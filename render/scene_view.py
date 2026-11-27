@@ -168,6 +168,7 @@ class SceneView(QRhiWidget):
         self._pipelines: dict[str, object] = {}
         self._scratch_pipelines: dict[str, object] = {}  # per-shape filter prepass (own canonical rpd)
         self._textures: dict[str, tuple] = {}   # media_id -> (QRhiTexture, size, signature)
+        self._mat_textures: dict[str, object] = {}   # material name -> QRhiTexture (albedo*AO)
         self._zoom = 1.0
         self._post_active = False    # warp or an enabled Master Shader needs an offscreen pass
 
@@ -485,7 +486,9 @@ class SceneView(QRhiWidget):
                     if shape is None or not shape.visible:
                         continue
                     active = _active_effects(shape)
-                    if not active and not shape.mask:
+                    mat_tex = (self._material_texture(shape.material_name, batch)
+                               if shape.material_name else None)
+                    if not active and not shape.mask and mat_tex is None:
                         active = [("plain", _GUIDE_STATE)]
                     cx, cy = shape.effective_center()
                     rx, ry, rz, persp = _rotation_params(shape, clock)
@@ -505,6 +508,13 @@ class SceneView(QRhiWidget):
                             filt_cat, filt_state, filt_effect = cat, state, eff
                         else:
                             base_active.append((cat, state, eff))
+
+                    if mat_tex is not None:
+                        built = self._pipeline_for("material.pbr")
+                        if built is not None:
+                            draws.extend(self._draw_entries_for(
+                                rhi, batch, shape, _material_state(shape), _effects()["material.pbr"],
+                                built[0], ctx, source_tex=mat_tex))
 
                     for cat, state, effect in base_active:
                         built = self._pipeline_for(state.effect)
@@ -718,13 +728,78 @@ class SceneView(QRhiWidget):
         batch.uploadTexture(tex, upload)
         return tex
 
+    def _material_texture(self, name: str, batch):
+        """Cached GPU texture for a bundled material: its albedo map multiplied
+        by its ambient-occlusion map (when present), downscaled to MATERIAL_TEX_SIZE.
+        Returns None if the material or its albedo can't be loaded."""
+        if name in self._mat_textures:
+            return self._mat_textures[name]
+        tex = None
+        data = _bake_material_image(name)
+        if data is not None:
+            tex = self.rhi().newTexture(QRhiTexture.RGBA8, QSize(MATERIAL_TEX_SIZE, MATERIAL_TEX_SIZE), 1)
+            tex.create()
+            batch.uploadTexture(tex, _texture_upload(tex, MATERIAL_TEX_SIZE, MATERIAL_TEX_SIZE, data))
+        self._mat_textures[name] = tex
+        return tex
+
     def releaseResources(self) -> None:
+        for tex in self._mat_textures.values():
+            if tex is not None:
+                tex.destroy()
+        self._mat_textures = {}
         for tex, _s, _sig in self._textures.values():
             tex.destroy()
         self._textures = {}
         self._res = {}
         self._pipelines = {}
         self._scratch_pipelines = {}
+
+
+MATERIAL_TEX_SIZE = 512
+
+
+@lru_cache(maxsize=32)
+def _bake_material_image(name: str) -> bytes | None:
+    """RGBA8 bytes (MATERIAL_TEX_SIZE squared) of `<name>-albedo` x `<name>-ao`."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage, QPainter
+    from vmapper.ui.materials import discover_materials
+    mat = discover_materials().get(name)
+    if mat is None:
+        return None
+
+    def load(suffix: str):
+        for p in sorted(mat.path.iterdir()):
+            if p.stem.lower().endswith(suffix) and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                img = QImage(str(p))
+                if not img.isNull():
+                    return img.scaled(MATERIAL_TEX_SIZE, MATERIAL_TEX_SIZE,
+                                      Qt.AspectRatioMode.IgnoreAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation
+                                      ).convertToFormat(QImage.Format.Format_RGBA8888)
+        return None
+    albedo = load("albedo")
+    if albedo is None:
+        return None
+    ao = load("-ao")
+    if ao is not None:
+        p = QPainter(albedo)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        p.drawImage(0, 0, ao)
+        p.end()
+    return bytes(albedo.constBits())
+
+
+def _material_state(shape) -> CategoryState:
+    """Synthetic (never persisted) category state that draws `shape`'s 3D Texture."""
+    metallic = 1.0 if shape.material_finish == "metallic" else 0.0
+    vals = {"tiles": 100.0 / max(shape.material_size, 1.0),
+            "weight": max(0.0, min(1.0, shape.material_weight / 100.0)),
+            "roughness": max(0.0, min(1.0, shape.material_roughness / 100.0)),
+            "metallic": metallic}
+    return CategoryState(enabled=True, effect="material.pbr",
+                         params={"material.pbr": {k: AnimParam(value=v) for k, v in vals.items()}})
 
 
 def _solid_texture(rhi):

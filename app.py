@@ -5,7 +5,7 @@ import logging
 import signal
 import sys
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QLoggingCategory, QTimer
 from PySide6.QtWidgets import QApplication
 
 from vmapper.ui.main_window import MainWindow
@@ -16,6 +16,9 @@ log = logging.getLogger("vmapper")
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     argv = list(sys.argv if argv is None else argv)
+    # Bundled material PNGs carry malformed ICC profiles; libpng warns on every
+    # load but the image decodes fine. Silence only the imageio warning category.
+    QLoggingCategory.setFilterRules("qt.gui.imageio*=false")
     app = QApplication(argv)
     app.setQuitOnLastWindowClosed(False)
     app.setOrganizationName("vmapper")

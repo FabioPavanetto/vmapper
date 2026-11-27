@@ -23,6 +23,7 @@ from vmapper.ui.layers_panel import LayersPanel
 from vmapper.ui.master_shaders_panel import MasterShadersPanel
 from vmapper.ui.output_window import OutputWindow
 from vmapper.ui.param_binding import ParamBindings
+from vmapper.ui.properties_panel import PropertiesPanel
 from vmapper.ui.sequence_settings_panel import SequenceSettingsPanel
 from vmapper.ui.sequencer_panel import SequencerPanel
 from vmapper.ui.sources_panel import SourcesPanel
@@ -134,6 +135,8 @@ class MainWindow(QMainWindow):
 
         self.effects_panel = EffectsPanel(self.ctl, self.bindings)
         self._dock("Layers", LayersPanel(self.ctl), Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.properties_panel = PropertiesPanel(self.ctl, self.canvas.overlay)
+        self._dock("Properties", self.properties_panel, Qt.DockWidgetArea.LeftDockWidgetArea)
         self.sources_panel = SourcesPanel(self.ctl, self.effects_panel)
         self.master_shaders_panel = MasterShadersPanel(self.ctl)
         self.panels_tabs = QTabWidget()

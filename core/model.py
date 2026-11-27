@@ -15,7 +15,7 @@ from typing import Any
 import math
 
 from vmapper.core.anim import AnimParam
-from vmapper.core.geometry import TANGENT_MODES, Point, centroid
+from vmapper.core.geometry import TANGENT_MODES, Point, centroid, grid_point_count, resample_grid_points
 
 FORMAT = "vmapper-project"
 VERSION = 1
@@ -84,8 +84,22 @@ class Shape:
     handles: list[list[float]] = field(default_factory=list)  # per point: [out_dx, out_dy, in_dx, in_dy]
     grid_rows: int = 3   # kind == "grid" only: subdivisions of the 4-corner quad
     grid_cols: int = 4
+    # "3D Texture" (Properties panel): a material from `render/materials/<name>/`
+    # (see `vmapper.ui.materials`) draped over the shape. `material_name` is None
+    # for "(none)". Rendering this is not wired up yet -- stored and editable, but
+    # every shape still renders through its normal effect categories only; see
+    # PYTHON_REWRITE_PLAN.md for the deferred GPU work.
+    material_name: str | None = None
+    material_size: float = 25.0        # tiling scale, 0..100 (reference app's range)
+    material_weight: float = 100.0     # blend/intensity, 0..100
+    material_roughness: float = 50.0   # 0..100
+    material_finish: str = "matte"     # "matte" | "metallic"
+    render_mode: str = "fast"          # "fast" | "accurate" (Properties panel > Rendering > Mode)
 
     def __post_init__(self) -> None:
+        if (self.kind == "grid" and len(self.points) == 4
+                and grid_point_count(self.grid_rows, self.grid_cols) != 4):
+            self._upgrade_legacy_grid_points(self.grid_rows, self.grid_cols)
         self._sync_tangents()
 
     def _sync_tangents(self) -> None:
@@ -142,6 +156,48 @@ class Shape:
         if self.tangent_mode[index] == "symmetric":
             h[0], h[1] = -dx, -dy
 
+    def resize_grid(self, new_rows: int, new_cols: int) -> None:
+        """Resample a `kind == "grid"` shape's point grid to a new rows x cols
+        subdivision, bilinearly sampling the CURRENT -- possibly already-warped
+        -- grid so existing edits are preserved as closely as possible instead
+        of resetting to a flat quad. A no-op field update for any other kind
+        (grid_rows/grid_cols just sit there unused, same as before)."""
+        if self.kind != "grid":
+            self.grid_rows, self.grid_cols = new_rows, new_cols
+            return
+        if len(self.points) == grid_point_count(self.grid_rows, self.grid_cols):
+            self.points = resample_grid_points(self.points, self.grid_rows, self.grid_cols,
+                                               new_rows, new_cols)
+        else:
+            self._upgrade_legacy_grid_points(new_rows, new_cols)
+        self.grid_rows, self.grid_cols = new_rows, new_cols
+        self._sync_tangents()
+
+    def _upgrade_legacy_grid_points(self, rows: int, cols: int) -> None:
+        """A `kind == "grid"` shape saved before the full-point-grid rework only
+        has its 4 outer corners (TL, TR, BR, BL -- the old `rectangle()` winding
+        order). Expand them into a proper (rows+1)x(cols+1) grid via
+        `resample_grid_points()`'s 1x1-grid case, so old projects keep
+        rendering as a subdivided grid instead of silently degrading to
+        `fan_vertices()`'s flat-quad fallback."""
+        if len(self.points) != 4:
+            return
+        tl, tr, br, bl = self.points
+        self.points = resample_grid_points([tl, tr, bl, br], 1, 1, rows, cols)
+
+    def insert_point(self, index: int, point: Point, tangent_mode: str = "corner") -> None:
+        """Insert a new point *before* `index` (so `index == len(points)` appends),
+        shifting `tangent_mode`/`handles` along with it -- used to turn a displayed
+        edge midpoint into a real, draggable point. Unlike `_sync_tangents()` (which
+        only pads/truncates at the *end*, for a points list resized some other way),
+        this keeps every other point's tangent/handle correctly aligned to its own
+        point after the insertion."""
+        if tangent_mode not in TANGENT_MODES:
+            raise ValueError(f"unknown tangent mode {tangent_mode!r}")
+        self.points.insert(index, point)
+        self.tangent_mode.insert(index, tangent_mode)
+        self.handles.insert(index, [0.0, 0.0, 0.0, 0.0])
+
     def translate(self, dx: float, dy: float) -> None:
         self.points = [(x + dx, y + dy) for x, y in self.points]
         if self.center is not None:
@@ -152,7 +208,10 @@ class Shape:
              "locked": self.locked, "visible": self.visible, "mask": self.mask,
              "effects": {k: v.to_json() for k, v in self.effects.items()},
              "tangentMode": list(self.tangent_mode), "handles": [list(h) for h in self.handles],
-             "gridRows": self.grid_rows, "gridCols": self.grid_cols}
+             "gridRows": self.grid_rows, "gridCols": self.grid_cols,
+             "materialName": self.material_name, "materialSize": self.material_size,
+             "materialWeight": self.material_weight, "materialRoughness": self.material_roughness,
+             "materialFinish": self.material_finish, "renderMode": self.render_mode}
         if self.center is not None:
             d["center"] = list(self.center)
         return d
@@ -167,7 +226,12 @@ class Shape:
                 tuple(d["center"]) if d.get("center") else None, d.get("locked", False),
                 d.get("visible", True), d.get("mask", False), tangent_mode=list(modes),
                 handles=[list(h) for h in d.get("handles", [])],
-                grid_rows=int(d.get("gridRows", 3)), grid_cols=int(d.get("gridCols", 4)))
+                grid_rows=int(d.get("gridRows", 3)), grid_cols=int(d.get("gridCols", 4)),
+                material_name=d.get("materialName"), material_size=float(d.get("materialSize", 25.0)),
+                material_weight=float(d.get("materialWeight", 100.0)),
+                material_roughness=float(d.get("materialRoughness", 50.0)),
+                material_finish=d.get("materialFinish", "matte"),
+                render_mode=d.get("renderMode", "fast"))
         s.effects = {k: CategoryState.from_json(v) for k, v in d.get("effects", {}).items()}
         s._sync_tangents()
         return s

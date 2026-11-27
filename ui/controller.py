@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
-from vmapper.core.geometry import Point, ellipse_points, regular_polygon
+from vmapper.core.geometry import Point, bbox, circle_bezier, edge_midpoint, regular_polygon
 from vmapper.core.media import MediaLibrary
 from vmapper.core.model import Group, Map, Project, Sequence, Shape
 
@@ -239,7 +239,16 @@ class SceneController(QObject):
             pts = [(cx - w, cy - radius), (cx + w, cy - radius), (cx + w, cy + radius), (cx - w, cy + radius)]
             return self.add_shape_points(pts, "polygon")
         if tool == "ellipse":
-            return self.add_shape_points(ellipse_points(cx, cy, radius / aspect, radius, 48), "ellipse")
+            # 4 real points + symmetric bezier handles (circle_bezier), not a dense
+            # many-sided polygon: matches the reference app (a circle starts with
+            # just 4 draggable points) while still rendering smoothly, since the
+            # curve pipeline (tessellate_outline) already supports bezier corners.
+            points, handles = circle_bezier(cx, cy, radius / aspect, radius)
+            shape = self.add_shape_points(points, "ellipse")
+            shape.tangent_mode = ["symmetric"] * 4
+            shape.handles = handles
+            self.shapesChanged.emit()
+            return shape
         if tool == "triangle":
             return self.add_shape_points(regular_polygon(cx, cy, radius, 3, aspect=aspect), "polygon")
         if tool == "grid":
@@ -267,6 +276,74 @@ class SceneController(QObject):
     def set_tangent_mode(self, shape_id: str, index: int, mode: str) -> None:
         self.begin_change()
         self.map.shapes[shape_id].set_tangent_mode(index, mode)
+        self.shapesChanged.emit()
+
+    def insert_point_at_edge(self, shape_id: str, edge_index: int) -> int:
+        """Turn a displayed edge-midpoint handle into a real point, at its current
+        position along the actual rendered edge (straight or bezier -- see
+        `geometry.edge_midpoint`). Returns the new point's index so the caller (a
+        drag that started on the midpoint handle) can immediately continue
+        dragging it, rather than needing a separate click afterwards."""
+        self.begin_change()
+        shape = self.map.shapes[shape_id]
+        mid = edge_midpoint(shape.points, shape.tangent_mode, shape.handles, edge_index)
+        new_index = edge_index + 1
+        shape.insert_point(new_index, mid)
+        self.shapesChanged.emit()
+        return new_index
+
+    # ---- Properties panel: position / size / material -------------------
+    def set_shape_rect(self, shape_id: str, x: float, y: float, w: float, h: float) -> None:
+        """Rescale/reposition every point (and bezier handle, so curves keep their
+        shape) to match a new bounding box -- the Properties panel's X/Y/W/H
+        fields. A zero-size source bbox (a single-point degenerate shape) is
+        guarded against rather than dividing by zero."""
+        self.begin_change()
+        shape = self.map.shapes[shape_id]
+        x0, y0, x1, y1 = bbox(shape.points)
+        ow, oh = max(x1 - x0, 1e-9), max(y1 - y0, 1e-9)
+        sx, sy = w / ow, h / oh
+        shape.points = [((px - x0) * sx + x, (py - y0) * sy + y) for px, py in shape.points]
+        shape.handles = [[hx * sx, hy * sy, ix * sx, iy * sy] for hx, hy, ix, iy in shape.handles]
+        if shape.center is not None:
+            cx, cy = shape.center
+            shape.center = ((cx - x0) * sx + x, (cy - y0) * sy + y)
+        self.shapesChanged.emit()
+
+    def set_shape_center(self, shape_id: str, cx: float, cy: float) -> None:
+        self.begin_change()
+        self.map.shapes[shape_id].center = (cx, cy)
+        self.shapesChanged.emit()
+
+    def reset_shape_position(self, shape_id: str) -> None:
+        """Clear the custom centre override (Properties panel "Reset position"),
+        back to the shape's automatic area centroid."""
+        self.begin_change()
+        self.map.shapes[shape_id].center = None
+        self.shapesChanged.emit()
+
+    def set_shape_material(self, shape_id: str, name: str | None) -> None:
+        self.begin_change()
+        self.map.shapes[shape_id].material_name = name
+        self.shapesChanged.emit()
+
+    def set_shape_material_params(self, shape_id: str, *, size: float | None = None,
+                                  weight: float | None = None, roughness: float | None = None,
+                                  finish: str | None = None) -> None:
+        shape = self.map.shapes[shape_id]
+        if size is not None:
+            shape.material_size = size
+        if weight is not None:
+            shape.material_weight = weight
+        if roughness is not None:
+            shape.material_roughness = roughness
+        if finish is not None:
+            shape.material_finish = finish
+        self.shapesChanged.emit()
+
+    def set_shape_render_mode(self, shape_id: str, mode: str) -> None:
+        self.begin_change()
+        self.map.shapes[shape_id].render_mode = mode
         self.shapesChanged.emit()
 
     def move_handle(self, shape_id: str, index: int, which: str, dx: float, dy: float) -> None:

@@ -191,14 +191,14 @@ class EffectsPanel(QWidget):
         shape = self._selected_shape()
         if shape is not None and shape.kind == "grid":
             self.ctl.begin_change()
-            shape.grid_rows = v
+            shape.resize_grid(v, shape.grid_cols)   # resamples the point grid, not just the count
             self.ctl.shapesChanged.emit()
 
     def _on_grid_cols(self, v: int) -> None:
         shape = self._selected_shape()
         if shape is not None and shape.kind == "grid":
             self.ctl.begin_change()
-            shape.grid_cols = v
+            shape.resize_grid(shape.grid_rows, v)
             self.ctl.shapesChanged.emit()
 
     def _on_toggle(self, cat: str, state, on: bool) -> None:
@@ -378,6 +378,13 @@ def _clear_layout(layout) -> None:
     until `deleteLater()`'s deferred deletion is actually processed, which can
     leave stale content from the previous category painted on top of the next
     rebuild for a frame or more. Hiding it immediately avoids that.
+
+    A *nested* layout added via `addLayout()` (not wrapped in its own QWidget)
+    has no `.widget()` of its own, so it's recursed into instead of being
+    skipped -- otherwise its child widgets are detached from the outer layout
+    but never hidden/deleted, left behind at their last position (regression:
+    this orphaned a stray "ghost" label/spinbox from the previous rebuild in
+    the Properties panel).
     """
     while layout.count():
         item = layout.takeAt(0)
@@ -385,6 +392,8 @@ def _clear_layout(layout) -> None:
         if w is not None:
             w.hide()
             w.deleteLater()
+        elif item.layout() is not None:
+            _clear_layout(item.layout())
 
 
 def _default(u):

@@ -11,7 +11,9 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from vmapper.core.geometry import Point, background_image_rect, centroid, nearest_point, point_in_polygon
+from vmapper.core.geometry import (Point, background_image_rect, centroid, edge_midpoint,
+                                   grid_point_count, nearest_point, point_in_polygon,
+                                   tessellate_outline)
 from vmapper.render.scene_view import SceneView
 from vmapper.ui.controller import SceneController
 
@@ -24,6 +26,8 @@ TANGENT_KEYS = {Qt.Key.Key_C: "corner", Qt.Key.Key_S: "symmetric", Qt.Key.Key_A:
 
 class Overlay(QWidget):
     """Transparent interaction/drawing layer stacked over the SceneView."""
+
+    activePointChanged = Signal()   # `active_point` was set or cleared -- see PropertiesPanel
 
     def __init__(self, controller: SceneController, parent: QWidget) -> None:
         super().__init__(parent)
@@ -39,6 +43,7 @@ class Overlay(QWidget):
         self._handle_drag: tuple[str, int, str] | None = None   # (shape_id, point index, "out"|"in")
         self.active_point: tuple[str, int] | None = None        # last-clicked vertex: shows its tangent handles
         self._weld_candidate: tuple[str, int] | None = None     # other shape's point a drag is about to weld to
+        self._midpoints_shown: set[str] = set()   # shapes double-clicked into "insert point" mode
         self.zoom = 1.0                 # View > Zoom In/Out/Zoom to Fit
         self.show_geometry = True       # View > Show Geometry
         self.show_all_centers = True    # View > Show All Centers
@@ -95,6 +100,7 @@ class Overlay(QWidget):
             self._paint_pen(qp)
         self._paint_welds(qp, shapes)
         self._paint_active_handles(qp, shapes, selection)
+        self._paint_midpoints(qp, shapes, selection)
 
     def _paint_welds(self, qp: QPainter, shapes: dict) -> None:
         """Cyan ring on every welded point (glued across two shapes), plus a bigger
@@ -154,6 +160,23 @@ class Overlay(QWidget):
         for hw in (out_w, in_w):
             qp.drawRect(QRectF(hw.x() - HANDLE_PX / 2, hw.y() - HANDLE_PX / 2, HANDLE_PX, HANDLE_PX))
 
+    def _paint_midpoints(self, qp: QPainter, shapes: dict, selection: set[str]) -> None:
+        """Small white dots at each edge's actual midpoint (on the rendered curve,
+        not the straight control polygon -- see `geometry.edge_midpoint`), shown
+        once a selected shape has been double-clicked into "insert point" mode
+        (`_midpoints_shown`): dragging one turns it into a real point, splitting
+        that edge (see `_hit_test_midpoint()` / `mousePressEvent`)."""
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.setBrush(QColor("#f2f2f2"))
+        for sid in self._midpoints_shown & selection:
+            shape = shapes.get(sid)
+            if shape is None or shape.locked or len(shape.points) < 2:
+                continue
+            n = len(shape.points)
+            for i in range(n):
+                mid = edge_midpoint(shape.points, shape.tangent_mode, shape.handles, i)
+                qp.drawEllipse(self.to_widget(mid), HANDLE_PX - 2, HANDLE_PX - 2)
+
     def _paint_shape(self, qp: QPainter, shape, color: str, selected: bool) -> None:
         if self.show_geometry:
             pts = [self.to_widget(p) for p in shape.points]
@@ -161,9 +184,19 @@ class Overlay(QWidget):
             pen.setWidthF(2.0 if selected else 1.0)
             qp.setPen(pen)
             qp.setBrush(Qt.BrushStyle.NoBrush)
-            qp.drawPolygon(pts)
-            if shape.kind == "grid" and len(pts) == 4:
-                self._paint_grid_lines(qp, pts, shape.grid_rows, shape.grid_cols)
+            if shape.kind == "grid" and len(pts) == grid_point_count(shape.grid_rows, shape.grid_cols):
+                # `pts` is the full (rows+1)x(cols+1) point grid, row-major -- a
+                # plain drawPolygon(pts) would wrongly connect them in that flat
+                # order instead of tracing the actual mesh; draw every row/column
+                # line between REAL adjacent points instead (also shows internal
+                # subdivisions bending when an internal point is dragged, unlike
+                # the old bilinear-from-4-corners guide lines).
+                self._paint_grid_wireframe(qp, pts, shape.grid_rows, shape.grid_cols)
+            else:
+                # Same bezier tessellation the renderer fills, so the outline
+                # hugs the curved shape instead of the straight control polygon.
+                outline = tessellate_outline(shape.points, shape.tangent_mode, shape.handles)
+                qp.drawPolygon([self.to_widget(p) for p in outline])
             if selected:
                 qp.setBrush(QColor("#ffb000"))
                 qp.setPen(Qt.PenStyle.NoPen)
@@ -175,31 +208,20 @@ class Overlay(QWidget):
             qp.setBrush(QColor("#ffffff") if selected else QColor("#888888"))
             qp.drawEllipse(c, HANDLE_PX - (2 if selected else 3), HANDLE_PX - (2 if selected else 3))
 
-    def _paint_grid_lines(self, qp: QPainter, pts: list[QPointF], rows: int, cols: int) -> None:
-        """Internal subdivision lines for a grid shape, bilinear across its 4 corners
-        (TL, TR, BR, BL). `to_widget` is an affine letterbox transform, so bilinear
-        interpolation of the already-widget-space corners is equivalent to doing it
-        in canvas space first -- no need to round-trip through canvas coordinates."""
-        tl, tr, br, bl = pts
-
-        def lerp(a: QPointF, b: QPointF, t: float) -> QPointF:
-            return QPointF(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t)
-
-        def bilinear(u: float, v: float) -> QPointF:
-            top = lerp(tl, tr, u)
-            bot = lerp(bl, br, u)
-            return lerp(top, bot, v)
-
+    def _paint_grid_wireframe(self, qp: QPainter, pts: list[QPointF], rows: int, cols: int) -> None:
+        """Every row/column line segment between REAL adjacent grid points
+        (`pts` already in row-major (rows+1)x(cols+1) widget-space order) -- the
+        outer rim traces the shape's true (possibly warped) outline, and the
+        internal lines bend wherever an internal point has been dragged,
+        instead of a fixed bilinear guide across just the 4 outer corners."""
+        stride = cols + 1
         qp.save()
-        pen = QPen(QColor(255, 255, 255, 110))
-        pen.setWidthF(1.0)
-        qp.setPen(pen)
-        for ri in range(1, rows):
-            v = ri / rows
-            qp.drawLine(bilinear(0.0, v), bilinear(1.0, v))
-        for ci in range(1, cols):
-            u = ci / cols
-            qp.drawLine(bilinear(u, 0.0), bilinear(u, 1.0))
+        for r in range(rows + 1):
+            for c in range(cols):
+                qp.drawLine(pts[r * stride + c], pts[r * stride + c + 1])
+        for c in range(cols + 1):
+            for r in range(rows):
+                qp.drawLine(pts[r * stride + c], pts[(r + 1) * stride + c])
         qp.restore()
 
     def _paint_pen(self, qp: QPainter) -> None:
@@ -237,22 +259,36 @@ class Overlay(QWidget):
                 self._pen_points.append(pos)
                 self.update()
             return
-        # select tool: a tangent handle of the active point takes priority, then vertices, then shapes
+        # select tool: a tangent handle of the active point takes priority, then a
+        # revealed edge-midpoint (turns into a real point, see below), then
+        # vertices, then shapes
         handle_hit = self._hit_test_handle(pos)
         if handle_hit is not None:
             self.ctl.begin_coalesced()
             self._handle_drag = handle_hit
+            return
+        midpoint_hit = self._hit_test_midpoint(pos)
+        if midpoint_hit is not None:
+            sid, edge_index = midpoint_hit
+            self.ctl.begin_coalesced()
+            new_index = self.ctl.insert_point_at_edge(sid, edge_index)
+            self.active_point = (sid, new_index)
+            self.activePointChanged.emit()
+            self._drag = (sid, new_index)
+            self._drag_last = pos
             return
         hit = self._hit_test(pos)
         if hit is None:
             if not (e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self.ctl.clear_selection()
             self.active_point = None
+            self.activePointChanged.emit()
             self.update()
             return
         sid, index = hit
         self.ctl.select_shape(sid, additive=bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
         self.active_point = (sid, index) if index >= 0 else None
+        self.activePointChanged.emit()
         self.ctl.begin_coalesced()
         self._drag = (sid, index)
         self._drag_last = pos
@@ -335,6 +371,37 @@ class Overlay(QWidget):
         if _dist(pos, (px + in_dx, py + in_dy)) <= tol:
             return (sid, index, "in")
         return None
+
+    def _hit_test_midpoint(self, pos: Point) -> tuple[str, int] | None:
+        tol = self._hit_tol()
+        for sid in self._midpoints_shown & self.ctl.selection:
+            shape = self.ctl.map.shapes.get(sid)
+            if shape is None or shape.locked or len(shape.points) < 2:
+                continue
+            for i in range(len(shape.points)):
+                mid = edge_midpoint(shape.points, shape.tangent_mode, shape.handles, i)
+                if _dist(pos, mid) <= tol:
+                    return (sid, i)
+        return None
+
+    def mouseDoubleClickEvent(self, e: QMouseEvent) -> None:
+        if self.ctl.tool != "select":
+            return
+        pos = self.to_canvas(e.position())
+        hit = self._hit_test(pos)
+        if hit is None:
+            return
+        sid, _index = hit
+        shape = self.ctl.map.shapes.get(sid)
+        if shape is None or shape.locked or shape.kind == "grid":
+            # a grid's points already follow a fixed rows x cols structure (and
+            # every one of them is already a real, draggable point -- see
+            # _paint_grid_wireframe()); inserting an arbitrary extra point would
+            # break that row-major layout, so this toggle doesn't apply to it.
+            return
+        self._midpoints_shown ^= {sid}
+        self.ctl.select_shape(sid)
+        self.update()
 
     def _hit_test(self, pos: Point):
         tol = self._hit_tol()
