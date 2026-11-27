@@ -1,0 +1,8 @@
+{
+ "id": "fill.corner", "label": "Corner", "category": "fill", "fragment": "fill_corner.frag",
+ "uniforms": [
+  {"name": "cornerColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"},
+  {"name": "fillPercentage", "type": "float", "default": 0.5, "min": 0, "max": 1, "label": "Fill"},
+  {"name": "cornerSmooth", "type": "float", "default": 0.3, "min": 0, "max": 1, "label": "Smooth"}
+ ]
+}

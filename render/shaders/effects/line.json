@@ -1,0 +1,10 @@
+{
+ "id": "line.normal", "label": "Line", "category": "line", "fragment": "line.frag",
+ "uniforms": [
+  {"name": "linesColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"},
+  {"name": "linesThickness", "type": "float", "default": 0.01, "min": 0, "max": 0.5, "label": "Thickness"},
+  {"name": "linesLength", "type": "float", "default": 0.5, "min": 0, "max": 1, "label": "Length"},
+  {"name": "linesRevolutionFrequency", "type": "float", "default": 0.5, "min": 0, "max": 2, "label": "Speed"},
+  {"name": "linesDashesNumber", "type": "int", "default": 1, "min": 1, "max": 50, "label": "Dashes"}
+ ]
+}

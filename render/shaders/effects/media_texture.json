@@ -1,0 +1,11 @@
+{
+ "id": "media.texture", "label": "Media", "category": "media", "fragment": "media_texture.frag",
+ "sampler": true,
+ "uniforms": [
+  {"name": "cropX", "type": "float", "default": 0.0, "min": 0, "max": 1, "label": "Crop X"},
+  {"name": "cropY", "type": "float", "default": 0.0, "min": 0, "max": 1, "label": "Crop Y"},
+  {"name": "cropW", "type": "float", "default": 1.0, "min": 0, "max": 1, "label": "Crop W"},
+  {"name": "cropH", "type": "float", "default": 1.0, "min": 0, "max": 1, "label": "Crop H"},
+  {"name": "tint", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Tint"}
+ ]
+}

@@ -1,0 +1,8 @@
+{
+ "id": "plain.random", "label": "Random Color", "category": "plain", "fragment": "plain_random.frag",
+ "uniforms": [
+  {"name": "randomColor1", "type": "vec4", "default": [1,0,0,1], "min": 0, "max": 1, "label": "Color 1"},
+  {"name": "randomColor2", "type": "vec4", "default": [0,0,1,1], "min": 0, "max": 1, "label": "Color 2"},
+  {"name": "changeSpeed", "type": "float", "default": 2.0, "min": 0.1, "max": 20, "label": "Speed"}
+ ]
+}

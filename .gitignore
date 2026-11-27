@@ -1,0 +1,5 @@
+.DS_Store
+render/materials/
+render/shaders/user_effects/
+__pycache__/
+*.pyc

@@ -1,0 +1,9 @@
+{
+ "id": "rotation.normal", "label": "Rotation", "category": "rotation", "fragment": "rotation.frag",
+ "uniforms": [
+  {"name": "rotX", "type": "float", "default": 0.0, "min": -1, "max": 1, "label": "Rotation X"},
+  {"name": "rotY", "type": "float", "default": 0.0, "min": -1, "max": 1, "label": "Rotation Y"},
+  {"name": "rotZ", "type": "float", "default": 0.0, "min": -1, "max": 1, "label": "Rotation Z"},
+  {"name": "perspective", "type": "float", "default": 0.0, "min": 0, "max": 1, "label": "Perspective"}
+ ]
+}

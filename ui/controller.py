@@ -1,0 +1,317 @@
+"""Editing state that sits on top of the project model and drives the UI.
+
+Holds the current sequence, selection, active tool and group, and emits Qt
+signals so the Layers panel, canvas and effects panel stay in sync. Shape
+mutations go through here so undo and change notification are centralised.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from PySide6.QtCore import QObject, Signal
+
+from vmapper.core.geometry import Point, ellipse_points, regular_polygon
+from vmapper.core.media import MediaLibrary
+from vmapper.core.model import Group, Map, Project, Sequence, Shape
+
+
+@dataclass
+class UndoStack:
+    """Snapshot-based undo/redo of whole-project JSON states."""
+    _undo: list = field(default_factory=list)
+    _redo: list = field(default_factory=list)
+    limit: int = 100
+
+    def record(self, snapshot: dict) -> None:
+        """Push the state that existed *before* a change; clears redo."""
+        self._undo.append(snapshot)
+        del self._undo[: max(0, len(self._undo) - self.limit)]
+        self._redo.clear()
+
+    def undo(self, current: dict) -> dict | None:
+        if not self._undo:
+            return None
+        self._redo.append(current)
+        return self._undo.pop()
+
+    def redo(self, current: dict) -> dict | None:
+        if not self._redo:
+            return None
+        self._undo.append(current)
+        return self._redo.pop()
+
+    def clear(self) -> None:
+        self._undo.clear()
+        self._redo.clear()
+
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+
+TOOLS = ("select", "rectangle", "ellipse", "triangle", "pen", "grid")
+
+
+class SceneController(QObject):
+    projectChanged = Signal()
+    sequenceChanged = Signal(str)
+    shapesChanged = Signal()           # geometry/visibility/order changed
+    selectionChanged = Signal()
+    groupChanged = Signal()
+    toolChanged = Signal(str)
+    historyChanged = Signal()          # undo/redo availability changed
+
+    def __init__(self, project: Project | None = None, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._project = project or Project.new()
+        self._sequence_id = next(iter(self._project.sequences))
+        self._active_group_id = self.sequence.groups[0].id
+        self._selection: set[str] = set()
+        self._tool = "select"
+        self._undo = UndoStack()
+        self._coalescing = False       # suppress snapshots during a continuous drag
+        self.media = MediaLibrary()
+        # Any structural change (disabling a Media effect, deleting its shape, loading a
+        # different project, undo/redo) can orphan a camera/video/Syphon/NDI source; GC it
+        # from both signals so every path that touches shapes or swaps the project is covered.
+        self.shapesChanged.connect(self._gc_media)
+        self.projectChanged.connect(self._gc_media)
+
+    def _gc_media(self) -> None:
+        referenced = {
+            state.media_id
+            for m in self._project.maps.values()
+            for shape in m.shapes.values()
+            for state in shape.effects.values()
+            if state.enabled and state.media_id
+        }
+        self.media.gc(referenced)
+
+    # ---- undo/redo ------------------------------------------------------
+    def begin_change(self) -> None:
+        """Record the current project state before a mutation (unless coalescing)."""
+        if self._coalescing:
+            return
+        self._undo.record(self._project.to_json())
+        self.historyChanged.emit()
+
+    def begin_coalesced(self) -> None:
+        """Start a drag: record once, then suppress further snapshots until end."""
+        if not self._coalescing:
+            self.begin_change()
+            self._coalescing = True
+
+    def end_coalesced(self) -> None:
+        self._coalescing = False
+
+    def can_undo(self) -> bool:
+        return self._undo.can_undo()
+
+    def can_redo(self) -> bool:
+        return self._undo.can_redo()
+
+    def undo(self) -> None:
+        snap = self._undo.undo(self._project.to_json())
+        if snap is not None:
+            self._reload(snap)
+
+    def redo(self) -> None:
+        snap = self._undo.redo(self._project.to_json())
+        if snap is not None:
+            self._reload(snap)
+
+    def _reload(self, snapshot: dict) -> None:
+        self._project = Project.from_json(snapshot)
+        if self._sequence_id not in self._project.sequences:
+            self._sequence_id = next(iter(self._project.sequences))
+        if not any(g.id == self._active_group_id for g in self.sequence.groups):
+            self._active_group_id = self.sequence.groups[0].id
+        self._selection &= set(self.map.shapes)
+        self.projectChanged.emit()
+        self.sequenceChanged.emit(self._sequence_id)
+        self.shapesChanged.emit()
+        self.selectionChanged.emit()
+        self.historyChanged.emit()
+
+    # ---- accessors ------------------------------------------------------
+    @property
+    def project(self) -> Project:
+        return self._project
+
+    @property
+    def sequence(self) -> Sequence:
+        return self._project.sequences[self._sequence_id]
+
+    @property
+    def sequence_id(self) -> str:
+        return self._sequence_id
+
+    @property
+    def map(self) -> Map:
+        return self._project.maps[self.sequence.map_id]
+
+    @property
+    def active_group(self) -> Group:
+        return self.sequence.group(self._active_group_id)
+
+    @property
+    def selection(self) -> set[str]:
+        return set(self._selection)
+
+    @property
+    def tool(self) -> str:
+        return self._tool
+
+    # ---- project / sequence --------------------------------------------
+    def set_project(self, project: Project) -> None:
+        self._project = project
+        self._sequence_id = next(iter(project.sequences))
+        self._active_group_id = self.sequence.groups[0].id
+        self._selection.clear()
+        self._undo.clear()
+        self._coalescing = False
+        self.historyChanged.emit()
+        self.projectChanged.emit()
+        self.sequenceChanged.emit(self._sequence_id)
+        self.selectionChanged.emit()
+
+    def set_sequence(self, sid: str) -> None:
+        if sid not in self._project.sequences or sid == self._sequence_id:
+            return
+        self._sequence_id = sid
+        if not any(g.id == self._active_group_id for g in self.sequence.groups):
+            self._active_group_id = self.sequence.groups[0].id
+        self._selection.clear()
+        self.sequenceChanged.emit(sid)
+        self.selectionChanged.emit()
+
+    # ---- tool / group ---------------------------------------------------
+    def set_tool(self, tool: str) -> None:
+        if tool not in TOOLS:
+            raise ValueError(tool)
+        self._tool = tool
+        self.toolChanged.emit(tool)
+
+    def set_active_group(self, gid: str) -> None:
+        self._active_group_id = gid
+        self.groupChanged.emit()
+
+    def add_group(self, name: str | None = None) -> Group:
+        self.begin_change()
+        g = self.sequence.add_group(name)
+        self._active_group_id = g.id
+        self.shapesChanged.emit()
+        self.groupChanged.emit()
+        return g
+
+    def remove_group(self, gid: str) -> None:
+        groups = self.sequence.groups
+        if len(groups) <= 1:
+            return
+        self.begin_change()
+        shapes = [s for g in groups if g.id == gid for s in g.shape_ids]
+        for sid in shapes:
+            self.map.shapes.pop(sid, None)
+        self.sequence.groups = [g for g in groups if g.id != gid]
+        if self._active_group_id == gid:
+            self._active_group_id = self.sequence.groups[0].id
+        self._selection -= set(shapes)
+        self.shapesChanged.emit()
+        self.groupChanged.emit()
+        self.selectionChanged.emit()
+
+    # ---- shapes ---------------------------------------------------------
+    def add_shape_points(self, points: list[Point], kind: str = "polygon") -> Shape:
+        self.begin_change()
+        shape = self.map.add_shape(points, kind=kind)
+        self.active_group.shape_ids.append(shape.id)
+        self._selection = {shape.id}
+        self.shapesChanged.emit()
+        self.selectionChanged.emit()
+        return shape
+
+    def add_primitive(self, tool: str, cx: float, cy: float, radius: float = 0.18) -> Shape:
+        aspect = self._project.canvas[0] / self._project.canvas[1]
+        if tool == "rectangle":
+            w = radius / aspect
+            pts = [(cx - w, cy - radius), (cx + w, cy - radius), (cx + w, cy + radius), (cx - w, cy + radius)]
+            return self.add_shape_points(pts, "polygon")
+        if tool == "ellipse":
+            return self.add_shape_points(ellipse_points(cx, cy, radius / aspect, radius, 48), "ellipse")
+        if tool == "triangle":
+            return self.add_shape_points(regular_polygon(cx, cy, radius, 3, aspect=aspect), "polygon")
+        if tool == "grid":
+            w = radius / aspect
+            pts = [(cx - w, cy - radius), (cx + w, cy - radius), (cx + w, cy + radius), (cx - w, cy + radius)]
+            return self.add_shape_points(pts, "grid")
+        raise ValueError(tool)
+
+    def move_shape(self, shape_id: str, dx: float, dy: float) -> None:
+        self.map.shapes[shape_id].translate(dx, dy)
+        self.shapesChanged.emit()
+
+    def move_point(self, shape_id: str, index: int, pos: Point) -> None:
+        self.map.set_point(shape_id, index, pos)
+        self.shapesChanged.emit()
+
+    def weld_points(self, a: tuple[str, int], b: tuple[str, int]) -> None:
+        """Glue point `a` (just dragged) onto point `b` (drop target, different shape):
+        snaps `a` exactly onto `b`'s position and keeps them together afterwards."""
+        self.begin_change()
+        self.map.weld(a, b)
+        self.map.set_point(*b, self.map.shapes[b[0]].points[b[1]])   # re-propagate to the new group
+        self.shapesChanged.emit()
+
+    def set_tangent_mode(self, shape_id: str, index: int, mode: str) -> None:
+        self.begin_change()
+        self.map.shapes[shape_id].set_tangent_mode(index, mode)
+        self.shapesChanged.emit()
+
+    def move_handle(self, shape_id: str, index: int, which: str, dx: float, dy: float) -> None:
+        """Drag a bezier handle; `which` is 'out' or 'in'. Wrap calls in
+        begin_coalesced()/end_coalesced() so a whole drag is one undo step."""
+        shape = self.map.shapes[shape_id]
+        if which == "out":
+            shape.set_handle_out(index, dx, dy)
+        elif which == "in":
+            shape.set_handle_in(index, dx, dy)
+        else:
+            raise ValueError(which)
+        self.shapesChanged.emit()
+
+    def delete_selection(self) -> None:
+        if not self._selection:
+            return
+        self.begin_change()
+        for sid in self._selection:
+            self._project.remove_shape(self.map.id, sid)
+        self._selection.clear()
+        self.shapesChanged.emit()
+        self.selectionChanged.emit()
+
+    # ---- selection ------------------------------------------------------
+    def set_selection(self, ids: set[str]) -> None:
+        self._selection = set(ids)
+        self.selectionChanged.emit()
+
+    def toggle_selection(self, sid: str) -> None:
+        self._selection ^= {sid}
+        self.selectionChanged.emit()
+
+    def select_shape(self, sid: str, additive: bool = False) -> None:
+        if additive:
+            self._selection.add(sid)
+        else:
+            self._selection = {sid}
+        g = self.sequence.group_of_shape(sid)
+        if g is not None:
+            self._active_group_id = g.id
+            self.groupChanged.emit()
+        self.selectionChanged.emit()
+
+    def clear_selection(self) -> None:
+        if self._selection:
+            self._selection.clear()
+            self.selectionChanged.emit()

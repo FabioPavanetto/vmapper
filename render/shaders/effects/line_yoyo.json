@@ -1,0 +1,8 @@
+{
+ "id": "line.yoyo", "label": "Yoyo", "category": "line", "fragment": "line_yoyo.frag",
+ "uniforms": [
+  {"name": "linesColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"},
+  {"name": "linesThickness", "type": "float", "default": 0.05, "min": 0, "max": 0.5, "label": "Thickness"},
+  {"name": "linesSpeed", "type": "float", "default": 1.0, "min": 0, "max": 5, "label": "Speed"}
+ ]
+}

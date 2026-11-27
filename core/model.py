@@ -1,0 +1,738 @@
+"""Project data model (maps, shapes, sequences, groups, effects, grid) + JSON I/O.
+
+Structure follows the reconstructed reference model (docs/HEAVYM_FUNCTIONAL_SPEC.md):
+a Map owns Shapes; a Sequence uses one Map and owns Groups; a Group references
+shapes of that map and carries per-category effect state.
+"""
+from __future__ import annotations
+
+import itertools
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import math
+
+from vmapper.core.anim import AnimParam
+from vmapper.core.geometry import TANGENT_MODES, Point, centroid
+
+FORMAT = "vmapper-project"
+VERSION = 1
+_ids = itertools.count(1)
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}{next(_ids)}"
+
+
+def _bump_ids(existing: list[str]) -> None:
+    global _ids
+    nums = [int("".join(ch for ch in i if ch.isdigit()) or 0) for i in existing]
+    start = max(nums, default=0) + 1
+    current = next(_ids)
+    _ids = itertools.count(max(start, current))
+
+
+# ---------------------------------------------------------------- effects
+@dataclass
+class CategoryState:
+    """Effect category state on a shape: enabled flag, chosen effect, params per effect.
+
+    `instances`/`inner_offset` back the universal "Duplications" group seen in the
+    reference app on every effect category: the shape is drawn `instances` times,
+    each one scaled a bit further towards the shape's centre, down to
+    `inner_offset` (1.0 = all instances the same size, i.e. no visible effect) at
+    the innermost copy -- a cheap way to get concentric/nested repeats of border,
+    structure, etc. without a per-effect-shader feature.
+    """
+    enabled: bool = False
+    effect: str = ""
+    params: dict[str, dict[str, AnimParam]] = field(default_factory=dict)  # effect id -> name -> param
+    media_id: str | None = None   # for sampler effects (media.texture)
+    instances: int = 1            # Duplications > Number
+    inner_offset: float = 0.5     # Duplications > Inner Offset (0..1, scale of the innermost copy)
+
+    def to_json(self) -> dict:
+        d = {"enabled": self.enabled, "effect": self.effect,
+             "params": {e: {n: p.to_json() for n, p in ps.items()} for e, ps in self.params.items()},
+             "instances": self.instances, "innerOffset": self.inner_offset}
+        if self.media_id is not None:
+            d["media"] = self.media_id
+        return d
+
+    @classmethod
+    def from_json(cls, d: dict) -> "CategoryState":
+        return cls(d.get("enabled", False), d.get("effect", ""),
+                   {e: {n: AnimParam.from_json(p) for n, p in ps.items()} for e, ps in d.get("params", {}).items()},
+                   d.get("media"), int(d.get("instances", 1)), float(d.get("innerOffset", 0.5)))
+
+
+# ---------------------------------------------------------------- shapes / maps
+@dataclass
+class Shape:
+    id: str
+    name: str
+    points: list[Point]
+    kind: str = "polygon"          # polygon | ellipse | grid
+    center: Point | None = None    # None = automatic centroid
+    locked: bool = False
+    visible: bool = True
+    mask: bool = False
+    effects: dict[str, CategoryState] = field(default_factory=dict)   # category -> state (per shape)
+    tangent_mode: list[str] = field(default_factory=list)   # per point: corner | symmetric | asymmetric
+    handles: list[list[float]] = field(default_factory=list)  # per point: [out_dx, out_dy, in_dx, in_dy]
+    grid_rows: int = 3   # kind == "grid" only: subdivisions of the 4-corner quad
+    grid_cols: int = 4
+
+    def __post_init__(self) -> None:
+        self._sync_tangents()
+
+    def _sync_tangents(self) -> None:
+        n = len(self.points)
+        while len(self.tangent_mode) < n:
+            self.tangent_mode.append("corner")
+        del self.tangent_mode[n:]
+        while len(self.handles) < n:
+            self.handles.append([0.0, 0.0, 0.0, 0.0])
+        del self.handles[n:]
+
+    def category(self, key: str) -> CategoryState:
+        return self.effects.setdefault(key, CategoryState())
+
+    def effective_center(self) -> Point:
+        return self.center if self.center is not None else centroid(self.points)
+
+    def has_curve_at(self, index: int) -> bool:
+        return self.tangent_mode[index] != "corner"
+
+    def set_tangent_mode(self, index: int, mode: str) -> None:
+        if mode not in TANGENT_MODES:
+            raise ValueError(f"unknown tangent mode {mode!r}")
+        was_flat = self.tangent_mode[index] == "corner" and self.handles[index] == [0.0, 0.0, 0.0, 0.0]
+        self.tangent_mode[index] = mode
+        if mode == "corner":
+            self.handles[index] = [0.0, 0.0, 0.0, 0.0]
+        elif was_flat:
+            self._seed_handle(index)       # give a visible, draggable default along the local tangent
+        elif mode == "symmetric":
+            self.handles[index][2] = -self.handles[index][0]
+            self.handles[index][3] = -self.handles[index][1]
+
+    def _seed_handle(self, index: int) -> None:
+        n = len(self.points)
+        prev, nxt = self.points[(index - 1) % n], self.points[(index + 1) % n]
+        dx, dy = nxt[0] - prev[0], nxt[1] - prev[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            return
+        scale = length * 0.15
+        ux, uy = dx / length * scale, dy / length * scale
+        self.handles[index] = [ux, uy, -ux, -uy]
+
+    def set_handle_out(self, index: int, dx: float, dy: float) -> None:
+        h = self.handles[index]
+        h[0], h[1] = dx, dy
+        if self.tangent_mode[index] == "symmetric":
+            h[2], h[3] = -dx, -dy
+
+    def set_handle_in(self, index: int, dx: float, dy: float) -> None:
+        h = self.handles[index]
+        h[2], h[3] = dx, dy
+        if self.tangent_mode[index] == "symmetric":
+            h[0], h[1] = -dx, -dy
+
+    def translate(self, dx: float, dy: float) -> None:
+        self.points = [(x + dx, y + dy) for x, y in self.points]
+        if self.center is not None:
+            self.center = (self.center[0] + dx, self.center[1] + dy)
+
+    def to_json(self) -> dict:
+        d = {"id": self.id, "name": self.name, "kind": self.kind, "points": [list(p) for p in self.points],
+             "locked": self.locked, "visible": self.visible, "mask": self.mask,
+             "effects": {k: v.to_json() for k, v in self.effects.items()},
+             "tangentMode": list(self.tangent_mode), "handles": [list(h) for h in self.handles],
+             "gridRows": self.grid_rows, "gridCols": self.grid_cols}
+        if self.center is not None:
+            d["center"] = list(self.center)
+        return d
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Shape":
+        modes = d.get("tangentMode", [])
+        for m in modes:
+            if m not in TANGENT_MODES:
+                raise ValueError(f"unknown tangent mode {m!r}")
+        s = cls(d["id"], d["name"], [tuple(p) for p in d["points"]], d.get("kind", "polygon"),
+                tuple(d["center"]) if d.get("center") else None, d.get("locked", False),
+                d.get("visible", True), d.get("mask", False), tangent_mode=list(modes),
+                handles=[list(h) for h in d.get("handles", [])],
+                grid_rows=int(d.get("gridRows", 3)), grid_cols=int(d.get("gridCols", 4)))
+        s.effects = {k: CategoryState.from_json(v) for k, v in d.get("effects", {}).items()}
+        s._sync_tangents()
+        return s
+
+
+PointKey = tuple[str, int]   # (shape_id, point index)
+
+
+@dataclass
+class Map:
+    id: str
+    name: str
+    shapes: dict[str, Shape] = field(default_factory=dict)
+    # "Glue" groups: sets of (shape_id, point index) across *different* shapes that must
+    # stay coincident. Dragging one welded point in the editor moves every point in its
+    # group; it does not resist dragging a whole shape (that would need a constraint
+    # solver, out of scope here) -- it only keeps individually-dragged points together.
+    welds: list[set[PointKey]] = field(default_factory=list)
+
+    def add_shape(self, points: list[Point], name: str | None = None, kind: str = "polygon") -> Shape:
+        sid = new_id("shape")
+        s = Shape(sid, name or f"Face {len(self.shapes) + 1}", list(points), kind)
+        self.shapes[sid] = s
+        return s
+
+    # ---- point welding ---------------------------------------------------
+    def weld_group_of(self, key: PointKey) -> set[PointKey] | None:
+        for grp in self.welds:
+            if key in grp:
+                return grp
+        return None
+
+    def weld(self, a: PointKey, b: PointKey) -> None:
+        """Glue point `a` to point `b` (must be on different shapes); merges their
+        existing weld groups if either point was already glued to others."""
+        if a[0] == b[0]:
+            return
+        ga, gb = self.weld_group_of(a), self.weld_group_of(b)
+        if ga is not None and ga is gb:
+            return
+        merged = (ga or {a}) | (gb or {b})
+        self.welds = [g for g in self.welds if g is not ga and g is not gb]
+        self.welds.append(merged)
+
+    def unweld(self, key: PointKey) -> None:
+        grp = self.weld_group_of(key)
+        if grp is None:
+            return
+        grp.discard(key)
+        if len(grp) < 2:
+            self.welds.remove(grp)
+
+    def set_point(self, shape_id: str, index: int, pos: Point) -> None:
+        """Move one shape's point, propagating the same position to every point
+        welded to it (on other shapes)."""
+        self.shapes[shape_id].points[index] = pos
+        grp = self.weld_group_of((shape_id, index))
+        if grp is None:
+            return
+        for sid, idx in grp:
+            if (sid, idx) == (shape_id, index):
+                continue
+            shape = self.shapes.get(sid)
+            if shape is not None and idx < len(shape.points):
+                shape.points[idx] = pos
+
+    def _drop_shape_welds(self, shape_id: str) -> None:
+        self.welds = [{(s, i) for s, i in grp if s != shape_id} for grp in self.welds]
+        self.welds = [g for g in self.welds if len(g) >= 2]
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "name": self.name, "shapes": [s.to_json() for s in self.shapes.values()],
+                "welds": [[[s, i] for s, i in grp] for grp in self.welds]}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Map":
+        m = cls(d["id"], d["name"])
+        for sd in d.get("shapes", []):
+            s = Shape.from_json(sd)
+            m.shapes[s.id] = s
+        m.welds = [{(s, i) for s, i in grp} for grp in d.get("welds", [])]
+        return m
+
+
+# ---------------------------------------------------------------- groups
+BLEND_MODES = ("normal", "add", "multiply", "screen")
+
+
+@dataclass
+class Group:
+    id: str
+    name: str
+    color: str = "#ff7f00"
+    shape_ids: list[str] = field(default_factory=list)
+    visible: bool = True
+    locked: bool = False
+    folded: bool = False
+    blend_mode: str = "normal"
+    opacity: AnimParam = field(default_factory=lambda: AnimParam(1.0, minimum=0.0, maximum=1.0))
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "name": self.name, "color": self.color, "shapes": list(self.shape_ids),
+                "visible": self.visible, "locked": self.locked, "folded": self.folded,
+                "blendMode": self.blend_mode, "opacity": self.opacity.to_json()}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Group":
+        if d.get("blendMode", "normal") not in BLEND_MODES:
+            raise ValueError(f"unknown blend mode {d.get('blendMode')}")
+        return cls(d["id"], d["name"], d.get("color", "#ff7f00"), list(d.get("shapes", [])),
+                   d.get("visible", True), d.get("locked", False), d.get("folded", False),
+                   d.get("blendMode", "normal"), AnimParam.from_json(d.get("opacity", {"value": 1.0}), 0.0, 1.0))
+
+
+# ---------------------------------------------------------------- sequences / grid
+@dataclass
+class Sequence:
+    id: str
+    name: str
+    map_id: str
+    color: str = "#ffb000"
+    comment: str = ""
+    groups: list[Group] = field(default_factory=list)   # bottom -> top draw order
+    transition: str = "fade"
+    transition_duration: float = 0.2                     # seconds (UI default 0.20 s)
+    draft: bool = False
+
+    def group(self, gid: str) -> Group:
+        for g in self.groups:
+            if g.id == gid:
+                return g
+        raise KeyError(gid)
+
+    def add_group(self, name: str | None = None) -> Group:
+        g = Group(new_id("group"), name or f"Group {len(self.groups) + 1}")
+        self.groups.append(g)
+        return g
+
+    def group_of_shape(self, shape_id: str) -> Group | None:
+        for g in self.groups:
+            if shape_id in g.shape_ids:
+                return g
+        return None
+
+    def move_shapes_to_group(self, shape_ids: list[str], gid: str) -> None:
+        target = self.group(gid)
+        for g in self.groups:
+            g.shape_ids = [s for s in g.shape_ids if s not in shape_ids]
+        target.shape_ids.extend(s for s in shape_ids if s not in target.shape_ids)
+
+    def move_group(self, gid: str, delta: int) -> None:
+        i = [g.id for g in self.groups].index(gid)
+        j = max(0, min(len(self.groups) - 1, i + delta))
+        self.groups.insert(j, self.groups.pop(i))
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "name": self.name, "map": self.map_id, "color": self.color,
+                "comment": self.comment, "groups": [g.to_json() for g in self.groups],
+                "transition": self.transition, "transitionDuration": self.transition_duration,
+                "draft": self.draft}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Sequence":
+        return cls(d["id"], d["name"], d["map"], d.get("color", "#ffb000"), d.get("comment", ""),
+                   [Group.from_json(g) for g in d.get("groups", [])], d.get("transition", "fade"),
+                   float(d.get("transitionDuration", 0.2)), d.get("draft", False))
+
+
+@dataclass
+class SequencesGrid:
+    id: str
+    name: str = "Grid 1"
+    rows: int = 2
+    cols: int = 9
+    cells: dict[tuple[int, int], str] = field(default_factory=dict)   # (row, col) -> sequence id
+
+    def coord_of(self, sid: str) -> tuple[int, int] | None:
+        for c, s in self.cells.items():
+            if s == sid:
+                return c
+        return None
+
+    def first_empty(self) -> tuple[int, int]:
+        for r in range(self.rows):
+            for c in range(self.cols):
+                if (r, c) not in self.cells:
+                    return (r, c)
+        self.insert_row(self.rows)
+        return (self.rows - 1, 0)
+
+    def place(self, sid: str, coord: tuple[int, int]) -> None:
+        r, c = coord
+        if not (0 <= r < self.rows and 0 <= c < self.cols):
+            raise IndexError(coord)
+        if coord in self.cells:
+            raise ValueError(f"cell {coord} occupied")
+        old = self.coord_of(sid)
+        if old is not None:
+            del self.cells[old]
+        self.cells[coord] = sid
+
+    def swap(self, a: tuple[int, int], b: tuple[int, int]) -> None:
+        va, vb = self.cells.pop(a, None), self.cells.pop(b, None)
+        if va is not None:
+            self.cells[b] = va
+        if vb is not None:
+            self.cells[a] = vb
+
+    def insert_row(self, index: int) -> None:
+        self.cells = {((r + 1) if r >= index else r, c): s for (r, c), s in self.cells.items()}
+        self.rows += 1
+
+    def insert_column(self, index: int) -> None:
+        self.cells = {(r, (c + 1) if c >= index else c): s for (r, c), s in self.cells.items()}
+        self.cols += 1
+
+    def delete_row(self, index: int) -> list[str]:
+        removed = [s for (r, _), s in self.cells.items() if r == index]
+        self.cells = {((r - 1) if r > index else r, c): s for (r, c), s in self.cells.items() if r != index}
+        self.rows = max(1, self.rows - 1)
+        return removed
+
+    def delete_column(self, index: int) -> list[str]:
+        removed = [s for (_, c), s in self.cells.items() if c == index]
+        self.cells = {(r, (c - 1) if c > index else c): s for (r, c), s in self.cells.items() if c != index}
+        self.cols = max(1, self.cols - 1)
+        return removed
+
+    def ordered(self) -> list[str]:
+        """Sequence ids in reading order (row-major) – autopilot LeftToRight order."""
+        return [self.cells[k] for k in sorted(self.cells)]
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "name": self.name, "rows": self.rows, "cols": self.cols,
+                "cells": [[r, c, s] for (r, c), s in sorted(self.cells.items())]}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "SequencesGrid":
+        return cls(d["id"], d.get("name", "Grid"), d.get("rows", 2), d.get("cols", 9),
+                   {(r, c): s for r, c, s in d.get("cells", [])})
+
+
+# ---------------------------------------------------------------- output warp
+@dataclass
+class OutputWarp:
+    """Editable warp grid for the projector output.
+
+    A (rows+1) x (cols+1) lattice of destination points in normalised output
+    space (0..1, y down). Each point also carries its source uv (fixed, uniform
+    grid). Moving destination points warps the rendered scene; soft-edge values
+    feather the four edges. An identity warp maps the grid to the full output.
+    """
+    rows: int = 1
+    cols: int = 1
+    points: list[list[float]] = field(default_factory=list)   # flat [x,y] per vertex, row-major
+    soft_edge: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # L,R,T,B (0..0.5)
+    soft_gamma: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.points:
+            self.reset()
+
+    def reset(self) -> None:
+        self.points = []
+        for r in range(self.rows + 1):
+            for c in range(self.cols + 1):
+                self.points.append([c / self.cols, r / self.rows])
+
+    def index(self, r: int, c: int) -> int:
+        return r * (self.cols + 1) + c
+
+    def dest(self, r: int, c: int) -> tuple[float, float]:
+        p = self.points[self.index(r, c)]
+        return (p[0], p[1])
+
+    def set_dest(self, r: int, c: int, x: float, y: float) -> None:
+        self.points[self.index(r, c)] = [x, y]
+
+    def source(self, r: int, c: int) -> tuple[float, float]:
+        return (c / self.cols, r / self.rows)
+
+    def resize(self, rows: int, cols: int) -> None:
+        self.rows, self.cols = max(1, rows), max(1, cols)
+        self.reset()
+
+    def to_json(self) -> dict:
+        return {"rows": self.rows, "cols": self.cols, "points": self.points,
+                "softEdge": list(self.soft_edge), "softGamma": self.soft_gamma}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "OutputWarp":
+        w = cls(d.get("rows", 1), d.get("cols", 1), [list(p) for p in d.get("points", [])],
+                tuple(d.get("softEdge", (0, 0, 0, 0))), float(d.get("softGamma", 1.0)))
+        expected = (w.rows + 1) * (w.cols + 1)
+        if len(w.points) != expected:
+            w.reset()
+        return w
+
+
+# ---------------------------------------------------------------- timeline
+CUE_ACTIONS = ("PlaySequence", "Pause", "Stop", "JumpToCue", "None")
+CUE_TRIGGERS = ("Instant", "Manual")
+
+
+@dataclass
+class Cue:
+    id: str
+    timestamp: float                      # seconds
+    action: str = "PlaySequence"
+    sequence_id: str | None = None
+    jump_cue_id: str | None = None
+    trigger: str = "Instant"
+    name: str = ""
+    color: str = "#ffb000"
+    duration: float = 0.0                 # seconds; PlaySequence only. 0 = stays until another cue
+                                          # takes over (old behaviour); >0 auto-blackouts when it elapses.
+
+    def __post_init__(self) -> None:
+        if self.action not in CUE_ACTIONS:
+            raise ValueError(self.action)
+        if self.trigger not in CUE_TRIGGERS:
+            raise ValueError(self.trigger)
+        if self.duration < 0:
+            raise ValueError("duration must be >= 0")
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "t": self.timestamp, "action": self.action, "sequence": self.sequence_id,
+                "jumpCue": self.jump_cue_id, "trigger": self.trigger, "name": self.name, "color": self.color,
+                "duration": self.duration}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Cue":
+        return cls(d["id"], float(d["t"]), d.get("action", "PlaySequence"), d.get("sequence"),
+                   d.get("jumpCue"), d.get("trigger", "Instant"), d.get("name", ""), d.get("color", "#ffb000"),
+                   float(d.get("duration", 0.0)))
+
+
+# ---------------------------------------------------------------- project
+@dataclass
+class AutoPilotSettings:
+    active: bool = False
+    trigger: str = "Duration"          # Duration | Source
+    direction: str = "LeftToRight"     # LeftToRight | Random
+    loop: bool = True
+    uses_time: bool = False            # False -> beats
+    duration_ms: int = 4000
+    duration_beats: float = 16.0
+
+    def to_json(self) -> dict:
+        return dict(active=self.active, trigger=self.trigger, direction=self.direction, loop=self.loop,
+                    usesTime=self.uses_time, durationMs=self.duration_ms, durationBeats=self.duration_beats)
+
+    @classmethod
+    def from_json(cls, d: dict) -> "AutoPilotSettings":
+        return cls(d.get("active", False), d.get("trigger", "Duration"), d.get("direction", "LeftToRight"),
+                   d.get("loop", True), d.get("usesTime", False), int(d.get("durationMs", 4000)),
+                   float(d.get("durationBeats", 16.0)))
+
+
+@dataclass
+class MasterShaderSlot:
+    """One entry in the Output's Master Shaders chain: a full-frame post-processing
+    effect applied after every sequence is composited, independent of which one is
+    playing (reference app: Output > "+ Master Shaders"). `params` holds plain
+    floats (not AnimParam) -- keeping this simple for the first pass; the effect's
+    own default is used for anything not overridden."""
+    effect_id: str
+    enabled: bool = True
+    params: dict[str, float] = field(default_factory=dict)
+
+    def to_json(self) -> dict:
+        return {"effect": self.effect_id, "enabled": self.enabled, "params": dict(self.params)}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "MasterShaderSlot":
+        return cls(d["effect"], d.get("enabled", True), dict(d.get("params", {})))
+
+
+BG_IMAGE_FITS = ("width", "height", "expand", "custom")
+
+
+@dataclass
+class BackgroundImage:
+    """View > Show Image / Image Settings...: a reference photo traced over in the
+    editor (never rendered to the output) to prepare a mapping remotely, matching
+    the reference app's background-image feature.
+
+    - "width"/"height": scaled to match the canvas width/height, aspect kept,
+      centred; recomputed from the *current* canvas size every time (no stored
+      size), so it tracks a later canvas-resolution change automatically.
+    - "expand": stretched to fill the canvas exactly, aspect ignored; same
+      auto-tracking as width/height.
+    - "custom": a fixed size/position in canvas pixels set by the user; does NOT
+      change if the canvas resolution changes later.
+    """
+    visible: bool = False
+    path: str | None = None
+    fit: str = "width"
+    custom_w: float = 0.0
+    custom_h: float = 0.0
+    custom_x: float = 0.0
+    custom_y: float = 0.0
+    opacity: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.fit not in BG_IMAGE_FITS:
+            raise ValueError(f"unknown background image fit {self.fit!r}")
+
+    def to_json(self) -> dict:
+        return {"visible": self.visible, "path": self.path, "fit": self.fit,
+                "customW": self.custom_w, "customH": self.custom_h,
+                "customX": self.custom_x, "customY": self.custom_y, "opacity": self.opacity}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "BackgroundImage":
+        return cls(d.get("visible", False), d.get("path"), d.get("fit", "width"),
+                   float(d.get("customW", 0.0)), float(d.get("customH", 0.0)),
+                   float(d.get("customX", 0.0)), float(d.get("customY", 0.0)),
+                   float(d.get("opacity", 1.0)))
+
+
+@dataclass
+class Project:
+    canvas: tuple[int, int] = (1920, 1080)
+    maps: dict[str, Map] = field(default_factory=dict)
+    sequences: dict[str, Sequence] = field(default_factory=dict)
+    grid: SequencesGrid = field(default_factory=lambda: SequencesGrid(new_id("grid")))
+    cues: list[Cue] = field(default_factory=list)
+    timeline_duration: float = 600.0
+    autopilot: AutoPilotSettings = field(default_factory=AutoPilotSettings)
+    bpm: float = 120.0
+    master_opacity: float = 1.0
+    warp: OutputWarp = field(default_factory=OutputWarp)
+    # Output Setup overlay toggles (reference app's Output > Overlay / Setup dialog).
+    # Defaults follow the reference: cursor shown by default (you're usually still
+    # positioning things), geometry/selection/test-card overlays off by default.
+    output_show_cursor: bool = True
+    output_show_geometry: bool = False
+    output_show_selection_highlight: bool = False
+    show_test_card: bool = False
+    bg_image: BackgroundImage = field(default_factory=BackgroundImage)
+    master_shaders: list[MasterShaderSlot] = field(default_factory=list)
+
+    # ---- factories -------------------------------------------------------
+    @classmethod
+    def new(cls) -> "Project":
+        p = cls()
+        m = Map(new_id("map"), "Map 1")
+        p.maps[m.id] = m
+        p.add_sequence("Seq 1", m.id)
+        return p
+
+    def add_sequence(self, name: str | None = None, map_id: str | None = None,
+                     coord: tuple[int, int] | None = None) -> Sequence:
+        map_id = map_id or next(iter(self.maps))
+        s = Sequence(new_id("seq"), name or f"Seq {len(self.sequences) + 1}", map_id)
+        s.add_group("Group 1")
+        self.sequences[s.id] = s
+        self.grid.place(s.id, coord or self.grid.first_empty())
+        return s
+
+    def duplicate_sequence(self, sid: str) -> Sequence:
+        src = self.sequences[sid]
+        data = src.to_json()
+        data["id"] = new_id("seq")
+        data["name"] = f"{src.name} copy"
+        for g in data["groups"]:
+            g["id"] = new_id("group")
+        s = Sequence.from_json(data)
+        self.sequences[s.id] = s
+        self.grid.place(s.id, self.grid.first_empty())
+        return s
+
+    def remove_sequence(self, sid: str) -> None:
+        self.sequences.pop(sid)
+        c = self.grid.coord_of(sid)
+        if c is not None:
+            del self.grid.cells[c]
+        self.cues = [c for c in self.cues if c.sequence_id != sid]
+
+    def remove_shape(self, map_id: str, shape_id: str) -> None:
+        self.maps[map_id].shapes.pop(shape_id)
+        self.maps[map_id]._drop_shape_welds(shape_id)
+        for s in self.sequences.values():
+            if s.map_id == map_id:
+                for g in s.groups:
+                    if shape_id in g.shape_ids:
+                        g.shape_ids.remove(shape_id)
+
+    # ---- I/O ---------------------------------------------------------------
+    def to_json(self) -> dict:
+        return {"format": FORMAT, "version": VERSION, "canvas": list(self.canvas),
+                "maps": [m.to_json() for m in self.maps.values()],
+                "sequences": [s.to_json() for s in self.sequences.values()],
+                "grid": self.grid.to_json(), "cues": [c.to_json() for c in self.cues],
+                "timelineDuration": self.timeline_duration, "autopilot": self.autopilot.to_json(),
+                "bpm": self.bpm, "masterOpacity": self.master_opacity, "warp": self.warp.to_json(),
+                "outputShowCursor": self.output_show_cursor, "outputShowGeometry": self.output_show_geometry,
+                "outputShowSelectionHighlight": self.output_show_selection_highlight,
+                "showTestCard": self.show_test_card, "bgImage": self.bg_image.to_json(),
+                "masterShaders": [s.to_json() for s in self.master_shaders]}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Project":
+        if d.get("format") != FORMAT:
+            raise ValueError("not a vmapper project")
+        if int(d.get("version", 0)) > VERSION:
+            raise ValueError(f"project version {d.get('version')} is newer than supported {VERSION}")
+        p = cls(tuple(d.get("canvas", (1920, 1080))))
+        for md in d.get("maps", []):
+            m = Map.from_json(md)
+            p.maps[m.id] = m
+        for sd in d.get("sequences", []):
+            s = Sequence.from_json(sd)
+            if s.map_id not in p.maps:
+                raise ValueError(f"sequence {s.id} references unknown map {s.map_id}")
+            p.sequences[s.id] = s
+        p.grid = SequencesGrid.from_json(d["grid"]) if "grid" in d else SequencesGrid(new_id("grid"))
+        p.cues = [Cue.from_json(c) for c in d.get("cues", [])]
+        p.timeline_duration = float(d.get("timelineDuration", 600.0))
+        p.autopilot = AutoPilotSettings.from_json(d.get("autopilot", {}))
+        p.bpm = float(d.get("bpm", 120.0))
+        p.master_opacity = float(d.get("masterOpacity", 1.0))
+        if "warp" in d:
+            p.warp = OutputWarp.from_json(d["warp"])
+        p.output_show_cursor = bool(d.get("outputShowCursor", True))
+        p.output_show_geometry = bool(d.get("outputShowGeometry", False))
+        p.output_show_selection_highlight = bool(d.get("outputShowSelectionHighlight", False))
+        p.show_test_card = bool(d.get("showTestCard", False))
+        p.bg_image = BackgroundImage.from_json(d.get("bgImage", {}))
+        p.master_shaders = [MasterShaderSlot.from_json(s) for s in d.get("masterShaders", [])]
+        all_ids = list(p.maps) + list(p.sequences) + [g.id for s in p.sequences.values() for g in s.groups] + \
+            [sh for m in p.maps.values() for sh in m.shapes] + [c.id for c in p.cues] + [p.grid.id]
+        _bump_ids(all_ids)
+        return p
+
+    def save(self, path: Path, backup: bool = True, keep: int = 10) -> None:
+        import datetime
+        path = Path(path)
+        if backup and path.exists():
+            bdir = path.parent / "Backups"
+            bdir.mkdir(exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            (bdir / f"{path.stem}_previousSave_{stamp}{path.suffix}").write_bytes(path.read_bytes())
+            backups = sorted(bdir.glob(f"{path.stem}_previousSave_*{path.suffix}"))
+            for old in backups[:-keep]:
+                old.unlink()
+        tmp = Path(str(path) + ".tmp")
+        tmp.write_text(json.dumps(self.to_json(), indent=1))
+        tmp.replace(path)
+
+    def autosave(self, path: Path, keep: int = 5) -> Path:
+        """Write a timestamped autosave next to the project; returns the file path."""
+        import datetime
+        path = Path(path)
+        bdir = path.parent / "Backups"
+        bdir.mkdir(exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        out = bdir / f"{path.stem}_autoSave_{stamp}{path.suffix}"
+        out.write_text(json.dumps(self.to_json(), indent=1))
+        autos = sorted(bdir.glob(f"{path.stem}_autoSave_*{path.suffix}"))
+        for old in autos[:-keep]:
+            old.unlink()
+        return out
+
+    @classmethod
+    def load(cls, path: Path) -> "Project":
+        return cls.from_json(json.loads(Path(path).read_text()))

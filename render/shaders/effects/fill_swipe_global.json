@@ -1,0 +1,9 @@
+{
+ "id": "fill.swipe_global", "label": "Swipe (global)", "category": "fill", "fragment": "fill_swipe_global.frag",
+ "uniforms": [
+  {"name": "swipeColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"},
+  {"name": "swipeAngle", "type": "float", "default": 0.0, "min": 0, "max": 1, "label": "Angle"},
+  {"name": "swipeSpeed", "type": "float", "default": 0.4, "min": -2, "max": 2, "label": "Speed"},
+  {"name": "swipeSmooth", "type": "float", "default": 0.15, "min": 0, "max": 1, "label": "Smooth"}
+ ]
+}

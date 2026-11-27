@@ -1,0 +1,10 @@
+{
+ "id": "plain.gradient", "label": "Gradient", "category": "plain", "fragment": "plain_gradient.frag",
+ "uniforms": [
+  {"name": "gradientColor1", "type": "vec4", "default": [0,0,0,1], "min": 0, "max": 1, "label": "Color 1"},
+  {"name": "gradientColor2", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color 2"},
+  {"name": "colorsProportion", "type": "float", "default": 0.5, "min": 0, "max": 1, "label": "Proportion"},
+  {"name": "gradientAngle", "type": "float", "default": 0.0, "min": 0, "max": 1, "label": "Angle"},
+  {"name": "gradientMode", "type": "int", "default": 0, "min": 0, "max": 4, "label": "Mode (0 linear, 1 mirror, 2 radial, 3 angular, 4 diamond)"}
+ ]
+}

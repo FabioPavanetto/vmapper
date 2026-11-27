@@ -1,0 +1,6 @@
+{
+ "id": "plain.normal", "label": "Normal", "category": "plain", "fragment": "plain_normal.frag",
+ "uniforms": [
+  {"name": "plainColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"}
+ ]
+}

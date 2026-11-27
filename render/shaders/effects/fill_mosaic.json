@@ -1,0 +1,7 @@
+{
+ "id": "fill.mosaic", "label": "Mosaic", "category": "fill", "fragment": "fill_mosaic.frag",
+ "uniforms": [
+  {"name": "mosaicColor", "type": "vec4", "default": [1,1,1,1], "min": 0, "max": 1, "label": "Color"},
+  {"name": "mosaicSparkleFrequency", "type": "float", "default": 1.0, "min": -50, "max": 50, "label": "Sparkle"}
+ ]
+}
