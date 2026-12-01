@@ -13,6 +13,9 @@ from pathlib import Path
 
 class MediaSource:
     kind = "none"
+    # how many times this source reached the end of its media (looping or not). Still
+    # images / cameras never end. Autopilot's "Source" trigger watches this counter.
+    ended_count = 0
 
     def frame(self) -> tuple[int, int, bytes] | None:
         return None
@@ -94,9 +97,26 @@ class VideoSource(MediaSource):
             self._audio = QAudioOutput()
             self._player.setAudioOutput(self._audio)
         self._player.setSource(QUrl.fromLocalFile(self.path))
+        self.ended_count = 0
+        self._last_pos = 0
+        self._player.positionChanged.connect(self._on_position)
+        self._player.mediaStatusChanged.connect(self._on_status)
         if loop:
             self._player.setLoops(QMediaPlayer.Loops.Infinite)
         self._player.play()
+
+    def _on_position(self, pos: int) -> None:
+        # with infinite looping there is no EndOfMedia: a jump back to the start is a loop
+        dur = self._player.duration()
+        if dur > 0 and self._last_pos > dur * 0.5 and pos < dur * 0.25:
+            self.ended_count += 1
+        self._last_pos = pos
+
+    def _on_status(self, status) -> None:
+        from PySide6.QtMultimedia import QMediaPlayer
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.ended_count += 1
+            self._last_pos = 0
 
     def _on_frame(self, frame) -> None:
         if not frame.isValid():

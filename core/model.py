@@ -358,6 +358,10 @@ class Sequence:
     transition: str = "fade"
     transition_duration: float = 0.2                     # seconds (UI default 0.20 s)
     draft: bool = False
+    audio: str | None = None                             # file played while this sequence is displayed
+    # adjustable transition parameters, per transition id: {"wipe_left": {"smoothness": [0.2]}}
+    # (kept per id so switching transitions back and forth keeps the earlier settings)
+    transition_params: dict[str, dict[str, list[float]]] = field(default_factory=dict)
 
     def group(self, gid: str) -> Group:
         for g in self.groups:
@@ -391,19 +395,24 @@ class Sequence:
         return {"id": self.id, "name": self.name, "map": self.map_id, "color": self.color,
                 "comment": self.comment, "groups": [g.to_json() for g in self.groups],
                 "transition": self.transition, "transitionDuration": self.transition_duration,
-                "draft": self.draft}
+                "draft": self.draft, "audio": self.audio,
+                "transitionParams": {t: {k: list(v) for k, v in ps.items()}
+                                     for t, ps in self.transition_params.items() if ps}}
 
     @classmethod
     def from_json(cls, d: dict) -> "Sequence":
         return cls(d["id"], d["name"], d["map"], d.get("color", "#ffb000"), d.get("comment", ""),
-                   [Group.from_json(g) for g in d.get("groups", [])], d.get("transition", "fade"),
-                   float(d.get("transitionDuration", 0.2)), d.get("draft", False))
+                   [Group.from_json(g) for g in d.get("groups", [])],
+                   {"cut": "none"}.get(d.get("transition", "fade"), d.get("transition", "fade")),
+                   float(d.get("transitionDuration", 0.2)), d.get("draft", False), d.get("audio"),
+                   {t: {k: [float(x) for x in (v if isinstance(v, list) else [v])] for k, v in ps.items()}
+                    for t, ps in (d.get("transitionParams") or {}).items()})
 
 
 @dataclass
 class SequencesGrid:
     id: str
-    name: str = "Grid 1"
+    name: str = "Tab 1"
     rows: int = 2
     cols: int = 9
     cells: dict[tuple[int, int], str] = field(default_factory=dict)   # (row, col) -> sequence id
@@ -421,6 +430,15 @@ class SequencesGrid:
                     return (r, c)
         self.insert_row(self.rows)
         return (self.rows - 1, 0)
+
+    def next_empty_after(self, coord: tuple[int, int] | None) -> tuple[int, int]:
+        """First free cell after `coord` in reading order (wrapping), adding a row if full."""
+        cells = [(r, c) for r in range(self.rows) for c in range(self.cols)]
+        start = cells.index(coord) + 1 if coord in cells else 0
+        for cell in cells[start:] + cells[:start]:
+            if cell not in self.cells:
+                return cell
+        return self.first_empty()
 
     def place(self, sid: str, coord: tuple[int, int]) -> None:
         r, c = coord
@@ -534,6 +552,8 @@ class OutputWarp:
 # ---------------------------------------------------------------- timeline
 CUE_ACTIONS = ("PlaySequence", "Pause", "Stop", "JumpToCue", "None")
 CUE_TRIGGERS = ("Instant", "Manual")
+DEFAULT_CUE_COLOR = "#ffb000"
+JUMP_TO_START = "start"    # JumpToCue target meaning "00:00.000" rather than another cue
 
 
 @dataclass
@@ -545,7 +565,7 @@ class Cue:
     jump_cue_id: str | None = None
     trigger: str = "Instant"
     name: str = ""
-    color: str = "#ffb000"
+    color: str | None = None              # None = automatic: a Play cue shows its sequence's colour
     duration: float = 0.0                 # seconds; PlaySequence only. 0 = stays until another cue
                                           # takes over (old behaviour); >0 auto-blackouts when it elapses.
 
@@ -557,6 +577,24 @@ class Cue:
         if self.duration < 0:
             raise ValueError("duration must be >= 0")
 
+    def is_active(self, project: "Project") -> bool:
+        """False when the object this cue targets was deleted: it then only acts as a
+        marker until the target comes back or the action is changed."""
+        if self.action == "PlaySequence" and self.sequence_id is not None:
+            return self.sequence_id in project.sequences
+        if self.action == "JumpToCue" and self.jump_cue_id != JUMP_TO_START:
+            return any(c.id == self.jump_cue_id for c in project.cues)
+        return True
+
+    def display_color(self, project: "Project") -> str:
+        """Colour drawn on the timeline: the cue's own colour if one was picked, otherwise
+        (for a Play cue) the colour of the sequence it plays, so tiles and cues match."""
+        if self.color:
+            return self.color
+        if self.action == "PlaySequence" and self.sequence_id in project.sequences:
+            return project.sequences[self.sequence_id].color
+        return DEFAULT_CUE_COLOR
+
     def to_json(self) -> dict:
         return {"id": self.id, "t": self.timestamp, "action": self.action, "sequence": self.sequence_id,
                 "jumpCue": self.jump_cue_id, "trigger": self.trigger, "name": self.name, "color": self.color,
@@ -564,12 +602,41 @@ class Cue:
 
     @classmethod
     def from_json(cls, d: dict) -> "Cue":
+        color = d.get("color")
+        if color == DEFAULT_CUE_COLOR:
+            color = None      # older files stored the default explicitly: treat it as automatic
         return cls(d["id"], float(d["t"]), d.get("action", "PlaySequence"), d.get("sequence"),
-                   d.get("jumpCue"), d.get("trigger", "Instant"), d.get("name", ""), d.get("color", "#ffb000"),
+                   d.get("jumpCue"), d.get("trigger", "Instant"), d.get("name", ""), color,
                    float(d.get("duration", 0.0)))
 
 
 # ---------------------------------------------------------------- project
+@dataclass
+class AudioAnalysisSettings:
+    """Audio Analysis module: which frequency ranges (Hz) feed the Bass / Mid / High
+    levels that parameters can react to, and how loud each is scaled."""
+    enabled: bool = False
+    gain: float = 1.0                                  # global gain (panel slider)
+    bass: tuple[float, float] = (20.0, 250.0)
+    mid: tuple[float, float] = (250.0, 2500.0)
+    high: tuple[float, float] = (2500.0, 12000.0)
+    band_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+    def to_json(self) -> dict:
+        return {"enabled": self.enabled, "gain": self.gain, "bass": list(self.bass),
+                "mid": list(self.mid), "high": list(self.high), "bandGains": list(self.band_gains)}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "AudioAnalysisSettings":
+        base = cls()
+        def pair(key, default):
+            v = d.get(key, default)
+            return (float(v[0]), float(v[1]))
+        return cls(bool(d.get("enabled", False)), float(d.get("gain", 1.0)),
+                   pair("bass", base.bass), pair("mid", base.mid), pair("high", base.high),
+                   tuple(float(x) for x in d.get("bandGains", base.band_gains)))
+
+
 @dataclass
 class AutoPilotSettings:
     active: bool = False
@@ -579,16 +646,20 @@ class AutoPilotSettings:
     uses_time: bool = False            # False -> beats
     duration_ms: int = 4000
     duration_beats: float = 16.0
+    source_mode: str = "First"         # Source trigger: First (any source ends) | Last (all ended)
+    follow_playback: bool = True       # Sequencer scrolls to keep the played sequence in view
 
     def to_json(self) -> dict:
         return dict(active=self.active, trigger=self.trigger, direction=self.direction, loop=self.loop,
-                    usesTime=self.uses_time, durationMs=self.duration_ms, durationBeats=self.duration_beats)
+                    usesTime=self.uses_time, durationMs=self.duration_ms, durationBeats=self.duration_beats,
+                    sourceMode=self.source_mode, followPlayback=self.follow_playback)
 
     @classmethod
     def from_json(cls, d: dict) -> "AutoPilotSettings":
         return cls(d.get("active", False), d.get("trigger", "Duration"), d.get("direction", "LeftToRight"),
                    d.get("loop", True), d.get("usesTime", False), int(d.get("durationMs", 4000)),
-                   float(d.get("durationBeats", 16.0)))
+                   float(d.get("durationBeats", 16.0)), d.get("sourceMode", "First"),
+                   bool(d.get("followPlayback", True)))
 
 
 @dataclass
@@ -658,10 +729,16 @@ class Project:
     canvas: tuple[int, int] = (1920, 1080)
     maps: dict[str, Map] = field(default_factory=dict)
     sequences: dict[str, Sequence] = field(default_factory=dict)
-    grid: SequencesGrid = field(default_factory=lambda: SequencesGrid(new_id("grid")))
+    # Sequencer tabs: each tab is its own grid of sequences (a sequence lives in exactly one)
+    grids: list[SequencesGrid] = field(default_factory=lambda: [SequencesGrid(new_id("grid"))])
+    active_grid: int = 0
     cues: list[Cue] = field(default_factory=list)
     timeline_duration: float = 600.0
+    timeline_audio: str | None = None       # path of the audio file placed on the Timeline
+    timeline_audio_offset: float = 0.0      # seconds: "Start audio at"
+    timeline_pause_opacity: float | None = None   # master opacity while the timeline is paused (None = unchanged)
     autopilot: AutoPilotSettings = field(default_factory=AutoPilotSettings)
+    audio_analysis: AudioAnalysisSettings = field(default_factory=AudioAnalysisSettings)
     bpm: float = 120.0
     master_opacity: float = 1.0
     warp: OutputWarp = field(default_factory=OutputWarp)
@@ -684,6 +761,25 @@ class Project:
         p.add_sequence("Seq 1", m.id)
         return p
 
+    # ---- sequencer tabs ------------------------------------------------------
+    @property
+    def grid(self) -> SequencesGrid:
+        """The grid of the Sequencer tab currently shown."""
+        self.active_grid = min(max(self.active_grid, 0), len(self.grids) - 1)
+        return self.grids[self.active_grid]
+
+    @grid.setter
+    def grid(self, g: SequencesGrid) -> None:
+        self.grids[self.active_grid] = g
+
+    def grid_of(self, sid: str) -> SequencesGrid | None:
+        return next((g for g in self.grids if g.coord_of(sid) is not None), None)
+
+    def add_grid(self, name: str | None = None) -> SequencesGrid:
+        g = SequencesGrid(new_id("grid"), name or f"Tab {len(self.grids) + 1}")
+        self.grids.append(g)
+        return g
+
     def add_sequence(self, name: str | None = None, map_id: str | None = None,
                      coord: tuple[int, int] | None = None) -> Sequence:
         map_id = map_id or next(iter(self.maps))
@@ -693,24 +789,68 @@ class Project:
         self.grid.place(s.id, coord or self.grid.first_empty())
         return s
 
+    def clone_sequence_data(self, data: dict, name: str, grid: "SequencesGrid | None" = None,
+                            coord: tuple[int, int] | None = None) -> Sequence:
+        """New sequence copying everything in `data` (a Sequence.to_json()): groups and their
+        settings, transition, audio, AND its objects -- every shape is cloned (new id, same
+        geometry, effects, material...) so the copy can be edited without touching the
+        original. Welds between cloned shapes are cloned too. Shapes no longer in the map
+        are skipped."""
+        data = dict(data)
+        data["id"] = new_id("seq")
+        data["name"] = name
+        data["draft"] = False
+        if data.get("map") not in self.maps:
+            data["map"] = next(iter(self.maps))
+        m = self.maps[data["map"]]
+        mapping: dict[str, str] = {}
+        groups = []
+        for g in data.get("groups", []):
+            g = dict(g, id=new_id("group"))
+            new_ids = []
+            for shid in g.get("shapes", []):
+                src = m.shapes.get(shid)
+                if src is None:
+                    continue
+                if shid not in mapping:
+                    clone = Shape.from_json(dict(src.to_json(), id=new_id("shape")))
+                    m.shapes[clone.id] = clone
+                    mapping[shid] = clone.id
+                new_ids.append(mapping[shid])
+            g["shapes"] = new_ids
+            groups.append(g)
+        data["groups"] = groups
+        for weld in list(m.welds):
+            copied = {(mapping[sh], i) for sh, i in weld if sh in mapping}
+            if len(copied) >= 2:
+                m.welds.append(copied)
+        seq = Sequence.from_json(data)
+        if not seq.groups:
+            seq.add_group("Group 1")
+        self.sequences[seq.id] = seq
+        grid = grid or self.grid
+        grid.place(seq.id, coord if coord is not None else grid.first_empty())
+        return seq
+
+    def next_sequence_name(self) -> str:
+        names = {s.name for s in self.sequences.values()}
+        n = len(self.sequences) + 1
+        while f"Seq {n}" in names:
+            n += 1
+        return f"Seq {n}"
+
     def duplicate_sequence(self, sid: str) -> Sequence:
         src = self.sequences[sid]
-        data = src.to_json()
-        data["id"] = new_id("seq")
-        data["name"] = f"{src.name} copy"
-        for g in data["groups"]:
-            g["id"] = new_id("group")
-        s = Sequence.from_json(data)
-        self.sequences[s.id] = s
-        self.grid.place(s.id, self.grid.first_empty())
-        return s
+        grid = self.grid_of(sid) or self.grid
+        return self.clone_sequence_data(src.to_json(), f"{src.name} copy", grid,
+                                        grid.next_empty_after(grid.coord_of(sid)))
 
     def remove_sequence(self, sid: str) -> None:
         self.sequences.pop(sid)
-        c = self.grid.coord_of(sid)
-        if c is not None:
-            del self.grid.cells[c]
-        self.cues = [c for c in self.cues if c.sequence_id != sid]
+        g = self.grid_of(sid)
+        if g is not None:
+            del g.cells[g.coord_of(sid)]
+        # cues that played it are kept: they become inactive markers (Cue.is_active)
 
     def remove_shape(self, map_id: str, shape_id: str) -> None:
         self.maps[map_id].shapes.pop(shape_id)
@@ -726,8 +866,11 @@ class Project:
         return {"format": FORMAT, "version": VERSION, "canvas": list(self.canvas),
                 "maps": [m.to_json() for m in self.maps.values()],
                 "sequences": [s.to_json() for s in self.sequences.values()],
-                "grid": self.grid.to_json(), "cues": [c.to_json() for c in self.cues],
-                "timelineDuration": self.timeline_duration, "autopilot": self.autopilot.to_json(),
+                "grids": [g.to_json() for g in self.grids], "activeGrid": self.active_grid, "cues": [c.to_json() for c in self.cues],
+                "timelineDuration": self.timeline_duration, "timelineAudio": self.timeline_audio,
+                "timelineAudioOffset": self.timeline_audio_offset,
+                "timelinePauseOpacity": self.timeline_pause_opacity, "autopilot": self.autopilot.to_json(),
+                "audioAnalysis": self.audio_analysis.to_json(),
                 "bpm": self.bpm, "masterOpacity": self.master_opacity, "warp": self.warp.to_json(),
                 "outputShowCursor": self.output_show_cursor, "outputShowGeometry": self.output_show_geometry,
                 "outputShowSelectionHighlight": self.output_show_selection_highlight,
@@ -749,10 +892,19 @@ class Project:
             if s.map_id not in p.maps:
                 raise ValueError(f"sequence {s.id} references unknown map {s.map_id}")
             p.sequences[s.id] = s
-        p.grid = SequencesGrid.from_json(d["grid"]) if "grid" in d else SequencesGrid(new_id("grid"))
+        if d.get("grids"):
+            p.grids = [SequencesGrid.from_json(g) for g in d["grids"]]
+        elif "grid" in d:                                   # files from before Sequencer tabs
+            p.grids = [SequencesGrid.from_json(d["grid"])]
+        p.active_grid = int(d.get("activeGrid", 0))
         p.cues = [Cue.from_json(c) for c in d.get("cues", [])]
         p.timeline_duration = float(d.get("timelineDuration", 600.0))
+        p.timeline_audio = d.get("timelineAudio")
+        p.timeline_audio_offset = float(d.get("timelineAudioOffset", 0.0))
+        po = d.get("timelinePauseOpacity")
+        p.timeline_pause_opacity = None if po is None else float(po)
         p.autopilot = AutoPilotSettings.from_json(d.get("autopilot", {}))
+        p.audio_analysis = AudioAnalysisSettings.from_json(d.get("audioAnalysis", {}))
         p.bpm = float(d.get("bpm", 120.0))
         p.master_opacity = float(d.get("masterOpacity", 1.0))
         if "warp" in d:
@@ -764,7 +916,7 @@ class Project:
         p.bg_image = BackgroundImage.from_json(d.get("bgImage", {}))
         p.master_shaders = [MasterShaderSlot.from_json(s) for s in d.get("masterShaders", [])]
         all_ids = list(p.maps) + list(p.sequences) + [g.id for s in p.sequences.values() for g in s.groups] + \
-            [sh for m in p.maps.values() for sh in m.shapes] + [c.id for c in p.cues] + [p.grid.id]
+            [sh for m in p.maps.values() for sh in m.shapes] + [c.id for c in p.cues] + [g.id for g in p.grids]
         _bump_ids(all_ids)
         return p
 

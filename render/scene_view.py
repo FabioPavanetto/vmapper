@@ -459,6 +459,9 @@ class SceneView(QRhiWidget):
         mvp = rhi.clipSpaceCorrMatrix() * _canvas_matrix(size.width(), size.height(), canvas_aspect, self._zoom)
         mvp_bytes = struct.pack("<16f", *mvp.data())
         master = _clamp01(self.project.master_opacity)
+        if (self._show is not None and self._show.play_state == "Paused"
+                and self.project.timeline_pause_opacity is not None):
+            master = _clamp01(self.project.timeline_pause_opacity)   # Timeline settings: paused override
 
         master_chain = [slot for slot in self.project.master_shaders if slot.enabled]
         post_active = self._warp or bool(master_chain)
@@ -471,75 +474,30 @@ class SceneView(QRhiWidget):
             batch.uploadTexture(self._res["dummy_tex"],
                                 _texture_upload(self._res["dummy_tex"], 2, 2, b"\xff" * 16))
             self._res["dummy_uploaded"] = True
-        draws = []   # (ps, srb, vbuf, count)
-        for layer_sid, layer_op in self._render_layers():
-            seq: Sequence = self.project.sequences.get(layer_sid)
-            if seq is None:
-                continue
-            layer_master = master * layer_op
-            for group in seq.groups:
-                if not group.visible:
-                    continue
-                g_op = _clamp01(group.opacity.evaluate(clock)) * layer_master
-                for sid in group.shape_ids:
-                    shape = self.project.maps[seq.map_id].shapes.get(sid)
-                    if shape is None or not shape.visible:
-                        continue
-                    active = _active_effects(shape)
-                    mat_tex = (self._material_texture(shape.material_name, batch)
-                               if shape.material_name else None)
-                    if not active and not shape.mask and mat_tex is None:
-                        active = [("plain", _GUIDE_STATE)]
-                    cx, cy = shape.effective_center()
-                    rx, ry, rz, persp = _rotation_params(shape, clock)
-                    ctx = (cx, cy, aspect, persp, rx, ry, rz, mvp_bytes, clock, g_op, t, size)
-
-                    # A chosen shader with an "inputImage" input (a real post-processing
-                    # filter, picked for this one shape via the Shaders panel) needs to
-                    # sample the shape's OWN other content, not the raw scene -- unlike
-                    # `media.texture` (also sampler=True, but that just means "show the
-                    # assigned media_id", not "filter whatever's already drawn here").
-                    base_active, filt_cat, filt_state, filt_effect = [], None, None, None
-                    for cat, state in active:
-                        eff = _effects().get(state.effect)
-                        if eff is None:
-                            continue
-                        if eff.sampler and state.effect != "media.texture":
-                            filt_cat, filt_state, filt_effect = cat, state, eff
-                        else:
-                            base_active.append((cat, state, eff))
-
-                    if mat_tex is not None:
-                        built = self._pipeline_for("material.pbr")
-                        if built is not None:
-                            draws.extend(self._draw_entries_for(
-                                rhi, batch, shape, _material_state(shape), _effects()["material.pbr"],
-                                built[0], ctx, source_tex=mat_tex))
-
-                    for cat, state, effect in base_active:
-                        built = self._pipeline_for(state.effect)
-                        if built is None:
-                            continue
-                        ps = built[0]
-                        draws.extend(self._draw_entries_for(rhi, batch, shape, state, effect, ps, ctx))
-
-                    if filt_state is not None:
-                        built = self._pipeline_for(filt_state.effect)
-                        if built is not None:
-                            ps = built[0]
-                            scratch_tex = self._render_shape_scratch(cb, shape, base_active, ctx)
-                            draws.extend(self._draw_entries_for(rhi, batch, shape, filt_state, filt_effect,
-                                                                ps, ctx, source_tex=scratch_tex))
-
+        frame = (clock, aspect, mvp_bytes, t, size)
+        tr = self._show.transition_state() if self._show is not None else None
+        tr_built = self._transition_pipeline_for(tr[3]) if tr is not None and tr[3] != "none" else None
         scene_target = self._scene_target()
-        cb.beginPass(scene_target, QColor(0, 0, 0, 255), QRhiDepthStencilClearValue(1.0, 0), batch)
-        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
-        for ps, sb, vbuf, count in draws:
-            cb.setGraphicsPipeline(ps)
-            cb.setShaderResources(sb)
-            cb.setVertexInput(0, [(vbuf, 0)])
-            cb.draw(count)
-        cb.endPass()
+        if tr_built is not None:
+            # real transition: render the outgoing and incoming sequences into their own
+            # textures, then blend them with the transition shader into the scene target
+            from_sid, to_sid, progress, _tid = tr
+            scratch_rpd = self._canonical_scratch_rpd()
+            sides = []
+            for key, sid in (("trFrom", from_sid), ("trTo", to_sid)):
+                draws = self._collect_draws(cb, batch, sid, master, frame, scratch=True) if sid else []
+                sides.append((self._offscreen(key, shared_rpd=scratch_rpd), draws))
+            for i, ((tex, rt, _rpd, _sz), draws) in enumerate(sides):
+                self._run_draws(cb, rt, draws, size, batch if i == 0 else None)
+            to_seq = self.project.sequences.get(to_sid)
+            stored = to_seq.transition_params.get(_tid) if to_seq is not None else None
+            self._transition_pass(cb, scene_target, size, tr_built, sides[0][0][0], sides[1][0][0],
+                                  progress, t, _tid, stored)
+        else:
+            draws = []   # (ps, srb, vbuf, count)
+            for layer_sid, layer_op in self._render_layers():
+                draws.extend(self._collect_draws(cb, batch, layer_sid, master * layer_op, frame))
+            self._run_draws(cb, scene_target, draws, size, batch)
 
         if post_active:
             current_key = "sceneA"
@@ -557,6 +515,163 @@ class SceneView(QRhiWidget):
             b.destroy()
         if self._animate:
             self.update()
+
+    def _collect_draws(self, cb, batch, seq_id, layer_master, frame, scratch: bool = False) -> list:
+        """Draw tuples for every visible shape of one sequence. `scratch` builds them
+        against the offscreen scratch render-pass (used when the sequence is rendered
+        into its own texture for a transition) instead of the scene target."""
+        clock, aspect, mvp_bytes, t, size = frame
+        rhi = self.rhi()
+        pipe = self._scratch_pipeline_for if scratch else self._pipeline_for
+        draws: list = []
+        seq: Sequence = self.project.sequences.get(seq_id)
+        if seq is None:
+            return draws
+        for group in seq.groups:
+            if not group.visible:
+                continue
+            g_op = _clamp01(group.opacity.evaluate(clock)) * layer_master
+            for sid in group.shape_ids:
+                shape = self.project.maps[seq.map_id].shapes.get(sid)
+                if shape is None or not shape.visible:
+                    continue
+                active = _active_effects(shape)
+                mat_tex = (self._material_texture(shape.material_name, batch)
+                           if shape.material_name else None)
+                if not active and not shape.mask and mat_tex is None:
+                    active = [("plain", _GUIDE_STATE)]
+                cx, cy = shape.effective_center()
+                rx, ry, rz, persp = _rotation_params(shape, clock)
+                ctx = (cx, cy, aspect, persp, rx, ry, rz, mvp_bytes, clock, g_op, t, size)
+
+                # A chosen shader with an "inputImage" input (a real post-processing
+                # filter, picked for this one shape via the Shaders panel) needs to
+                # sample the shape's OWN other content, not the raw scene -- unlike
+                # `media.texture` (also sampler=True, but that just means "show the
+                # assigned media_id", not "filter whatever's already drawn here").
+                base_active, filt_cat, filt_state, filt_effect = [], None, None, None
+                for cat, state in active:
+                    eff = _effects().get(state.effect)
+                    if eff is None:
+                        continue
+                    if eff.sampler and state.effect != "media.texture":
+                        filt_cat, filt_state, filt_effect = cat, state, eff
+                    else:
+                        base_active.append((cat, state, eff))
+
+                if mat_tex is not None:
+                    built = pipe("material.pbr")
+                    if built is not None:
+                        draws.extend(self._draw_entries_for(
+                            rhi, batch, shape, _material_state(shape), _effects()["material.pbr"],
+                            built[0], ctx, source_tex=mat_tex))
+
+                for cat, state, effect in base_active:
+                    built = pipe(state.effect)
+                    if built is None:
+                        continue
+                    ps = built[0]
+                    draws.extend(self._draw_entries_for(rhi, batch, shape, state, effect, ps, ctx))
+
+                if filt_state is not None:
+                    built = pipe(filt_state.effect)
+                    if built is not None:
+                        ps = built[0]
+                        scratch_tex = self._render_shape_scratch(cb, shape, base_active, ctx)
+                        draws.extend(self._draw_entries_for(rhi, batch, shape, filt_state, filt_effect,
+                                                            ps, ctx, source_tex=scratch_tex))
+
+        return draws
+
+    def _run_draws(self, cb, target, draws, size, batch) -> None:
+        cb.beginPass(target, QColor(0, 0, 0, 255), QRhiDepthStencilClearValue(1.0, 0), batch)
+        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
+        for ps, sb, vbuf, count in draws:
+            cb.setGraphicsPipeline(ps)
+            cb.setShaderResources(sb)
+            cb.setVertexInput(0, [(vbuf, 0)])
+            cb.draw(count)
+        cb.endPass()
+
+    # ---- sequence transitions ----------------------------------------------------
+    def _transition_pipeline_for(self, tid: str):
+        key = ("transition", tid)
+        if key in self._pipelines:
+            return self._pipelines[key]
+        try:
+            result = self._build_transition_pipeline(tid)
+        except Exception as exc:
+            log.warning("transition %s unavailable: %s", tid, exc)
+            result = None
+        self._pipelines[key] = result
+        return result
+
+    def _build_transition_pipeline(self, tid: str):
+        from vmapper.render import transitions
+        rhi, r = self.rhi(), self._res
+        frag = QShader.fromSerialized(transitions.baked_fragment(transitions.normalize_id(tid)))
+        pbuf = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, transitions.PARAMS_BLOCK_SIZE)
+        pbuf.create()
+        srb = rhi.newShaderResourceBindings()       # creation-time layout only
+        srb.setBindings([
+            QRhiShaderResourceBinding.uniformBuffer(1, QRhiShaderResourceBinding.FragmentStage, pbuf),
+            QRhiShaderResourceBinding.sampledTexture(2, QRhiShaderResourceBinding.FragmentStage,
+                                                     r["dummy_tex"], r["sampler"]),
+            QRhiShaderResourceBinding.sampledTexture(3, QRhiShaderResourceBinding.FragmentStage,
+                                                     r["dummy_tex"], r["sampler"]),
+        ])
+        srb.create()
+        layout = QRhiVertexInputLayout()
+        layout.setBindings([QRhiVertexInputBinding(4 * 4)])      # position.xy, uv.xy
+        layout.setAttributes([
+            QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute.Float2, 0),
+            QRhiVertexInputAttribute(0, 1, QRhiVertexInputAttribute.Float2, 8),
+        ])
+        ps = rhi.newGraphicsPipeline()
+        ps.setTopology(QRhiGraphicsPipeline.Triangles)
+        ps.setShaderStages([
+            QRhiShaderStage(QRhiShaderStage.Vertex, _fullscreen_vertex_shader()),
+            QRhiShaderStage(QRhiShaderStage.Fragment, frag),
+        ])
+        ps.setVertexInputLayout(layout)
+        ps.setShaderResourceBindings(srb)
+        ps.setRenderPassDescriptor(self._scene_rpd())
+        if not ps.create():
+            raise RuntimeError("transition pipeline creation failed")
+        r.setdefault("pipeline_srbs", []).append((srb, pbuf))   # keep the layout objects alive
+        return ps
+
+    def _transition_pass(self, cb, target, size, ps, from_tex, to_tex, progress: float, t: float,
+                         tid: str = "fade", params: dict | None = None) -> None:
+        from vmapper.render import transitions
+        rhi = self.rhi()
+        quad = _fullscreen_quad()
+        vbuf = rhi.newBuffer(QRhiBuffer.Immutable, QRhiBuffer.VertexBuffer, len(quad) * 4)
+        vbuf.create()
+        pbuf = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, transitions.PARAMS_BLOCK_SIZE)
+        pbuf.create()
+        batch = rhi.nextResourceUpdateBatch()
+        batch.uploadStaticBuffer(vbuf, struct.pack(f"<{len(quad)}f", *quad))
+        ratio = size.width() / max(size.height(), 1)
+        batch.updateDynamicBuffer(pbuf, 0, transitions.PARAMS_BLOCK_SIZE,
+                                  transitions.pack_params(tid, _clamp01(progress), ratio, t, params))
+        sb = rhi.newShaderResourceBindings()
+        sb.setBindings([
+            QRhiShaderResourceBinding.uniformBuffer(1, QRhiShaderResourceBinding.FragmentStage, pbuf),
+            QRhiShaderResourceBinding.sampledTexture(2, QRhiShaderResourceBinding.FragmentStage,
+                                                     from_tex, self._res["sampler"]),
+            QRhiShaderResourceBinding.sampledTexture(3, QRhiShaderResourceBinding.FragmentStage,
+                                                     to_tex, self._res["sampler"]),
+        ])
+        sb.create()
+        self._res.setdefault("frame_bufs", []).extend([vbuf, pbuf, sb])
+        cb.beginPass(target, QColor(0, 0, 0, 255), QRhiDepthStencilClearValue(1.0, 0), batch)
+        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
+        cb.setGraphicsPipeline(ps)
+        cb.setShaderResources(sb)
+        cb.setVertexInput(0, [(vbuf, 0)])
+        cb.draw(len(quad) // 4)
+        cb.endPass()
 
     def _draw_entries_for(self, rhi, batch, shape, state, effect, ps, ctx, source_tex=None):
         """Build (ps, sb, vbuf, count) draw tuples for every "Duplications"

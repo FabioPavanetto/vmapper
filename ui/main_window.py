@@ -6,7 +6,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (QApplication, QDialog, QDockWidget, QFileDialog, QLabel,
-                               QMainWindow, QMessageBox, QTabWidget, QWidget)
+                               QMainWindow, QMessageBox, QSizePolicy, QTabWidget, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from vmapper.core.model import Project
 from vmapper.core.playback import Show
@@ -33,7 +34,8 @@ from vmapper.ui.warp_panel import WarpPanel
 
 DARK_QSS = """
 QMainWindow, QWidget { background-color: #1b1b1b; color: #d8d8d8; font-size: 11px; }
-QMainWindow::separator { background: #121212; width: 1px; height: 1px; }
+QMainWindow::separator { background: #3c3c3c; width: 2px; height: 2px; }
+QMainWindow::separator:hover { background: #ff9f0a; }
 
 QDockWidget { titlebar-close-icon: none; }
 QDockWidget::title {
@@ -119,6 +121,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.ctl = SceneController(project)
         self.show_obj = Show(self.ctl.project)
+        self._wire_sequence_audio()
         self.bindings = ParamBindings()
         self._path: Path | None = None
         self._output: OutputWindow | None = None
@@ -131,7 +134,25 @@ class MainWindow(QMainWindow):
 
         self.addToolBar(EditorToolBar(self.ctl, self))
         self.canvas = MappingCanvas(self.ctl)
-        self.setCentralWidget(self.canvas)
+        central = QWidget()
+        col = QVBoxLayout(central)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        col.addWidget(self.canvas, 1)
+        self._bottom_docks: list[QDockWidget] = []
+        self._bottom_hidden: list[QDockWidget] = []
+        self.bottom_toggle = QToolButton()
+        self.bottom_toggle.setAutoRaise(True)
+        self.bottom_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bottom_toggle.setFixedHeight(14)
+        self.bottom_toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.bottom_toggle.setToolTip("Show/hide Sequencer, Timeline and bottom panels")
+        self.bottom_toggle.setStyleSheet("QToolButton { background: #141414; color: #9a9a9a; border: 0; }"
+                                         "QToolButton:hover { background: #222; }")
+        self.bottom_toggle.clicked.connect(lambda: self.set_bottom_bar_visible(not self.bottom_bar_visible()))
+        col.addWidget(self.bottom_toggle)
+        self.setCentralWidget(central)
+        self._apply_bottom_toggle_label()
 
         self.effects_panel = EffectsPanel(self.ctl, self.bindings)
         self._dock("Layers", LayersPanel(self.ctl), Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -151,9 +172,17 @@ class MainWindow(QMainWindow):
         wdock.hide()
         self._warp_dock = wdock
         self.timeline = TimelinePanel(self.ctl, self.show_obj)
-        self._dock("Sequencer", SequencerPanel(self.ctl), Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.timeline.heightToggleRequested.connect(self.toggle_timeline_height)
+        self.sequencer_panel = SequencerPanel(self.ctl)
+        self.sequencer_panel.playRequested.connect(lambda sid: self.show_obj.display(sid))
+        self.sequencer_panel.played_id = lambda: self.show_obj.displayed
+        self.sequencer_panel.autopilotToggled.connect(lambda on: self.show_obj.set_autopilot(on))
+        self.sequencer_panel.stepRequested.connect(
+            lambda d: self.show_obj.next() if d > 0 else self.show_obj.previous())
+        self._dock("Sequencer", self.sequencer_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
         self._dock("Timeline", self.timeline, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.sequence_settings_panel = SequenceSettingsPanel(self.ctl)
+        self.sequence_settings_panel.previewRequested.connect(self.preview_transition)
         self._dock("Sequence Settings", self.sequence_settings_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.cue_settings_panel = CueSettingsPanel(self.ctl)
         self._dock("Cue Settings", self.cue_settings_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
@@ -161,6 +190,9 @@ class MainWindow(QMainWindow):
         self._dock("Audio Analysis & Tempo", self.audio_tempo_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
         self.timeline.ruler.cueSelected.connect(self.cue_settings_panel.set_cue)
         self.cue_settings_panel.deleted.connect(self.timeline.ruler.update)
+        self.cue_settings_panel.changed.connect(self.timeline.ruler.update)
+        self.ctl.shapesChanged.connect(self.timeline.ruler.update)    # e.g. a sequence's colour
+        self.timeline.ruler.cueEdited.connect(self.cue_settings_panel.set_cue)
         self._build_menu()
         self._update_title()
 
@@ -218,10 +250,51 @@ class MainWindow(QMainWindow):
         d.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
                       QDockWidget.DockWidgetFeature.DockWidgetFloatable)
         self.addDockWidget(area, d)
+        if area == Qt.DockWidgetArea.BottomDockWidgetArea:
+            self._bottom_docks.append(d)
         if collapsible:
             from vmapper.ui.collapsible_dock import make_collapsible
             make_collapsible(d, title)
         return d
+
+    def preview_transition(self, sid: str) -> None:
+        """Replay `sid`'s entry transition on the output: from what is playing now (or from
+        black if that is `sid` itself)."""
+        show = self.show_obj
+        if sid not in self.ctl.project.sequences or self.ctl.project.sequences[sid].draft:
+            return
+        if show.displayed == sid:
+            show.display(None)                          # blackout is immediate
+        show.display(sid)
+
+    def toggle_timeline_height(self) -> None:
+        """Timeline "adjust height" button: switch the bottom panels between a compact
+        height and half of the window."""
+        docks = [d for d in self._bottom_docks if not d.isHidden()]
+        if not docks:
+            return
+        compact, tall = 230, max(230, self.height() // 2)
+        target = compact if docks[0].height() > (compact + tall) // 2 else tall
+        self.resizeDocks(docks, [target] * len(docks), Qt.Orientation.Vertical)
+
+    def bottom_bar_visible(self) -> bool:
+        return not self._bottom_hidden
+
+    def set_bottom_bar_visible(self, visible: bool) -> None:
+        """Hide/show the whole bottom area (Sequencer, Timeline, settings...).
+        Docks the user had already closed stay closed when the bar comes back."""
+        if visible:
+            for d in self._bottom_hidden:
+                d.show()
+            self._bottom_hidden = []
+        else:
+            self._bottom_hidden = [d for d in self._bottom_docks if not d.isHidden()]
+            for d in self._bottom_hidden:
+                d.hide()
+        self._apply_bottom_toggle_label()
+
+    def _apply_bottom_toggle_label(self) -> None:
+        self.bottom_toggle.setText("\u25be" if self.bottom_bar_visible() else "\u25b4")
 
     def _build_menu(self) -> None:
         self._build_file_menu()
@@ -596,13 +669,38 @@ class MainWindow(QMainWindow):
         self._last = now
         self.show_obj.tick(dt)
         self.ctl.media.advance(dt)
+        self.ctl.timeline_audio.sync(self.show_obj)
+        self.ctl.audio_analyzer.update(self.show_obj, dt)
         self.timeline.refresh()
+        self.sequencer_panel.refresh_playing()
         self.audio_tempo_panel.refresh()
         if self._live:
             self.canvas.overlay.hide()
 
+    def _wire_sequence_audio(self) -> None:
+        """Per-sequence audio follows the Show: starts when a sequence becomes displayed
+        (or is re-triggered by a Play cue). The sequence already showing at startup counts
+        as displayed, so giving it audio plays it right away."""
+        audio = self.ctl.sequence_audio
+        self.show_obj.on_displayed_changed.append(audio.on_displayed)
+        self.show_obj.on_sequence_replayed.append(lambda sid: audio.on_displayed(sid, restart=True))
+        audio.displayed = self.show_obj.displayed
+        self.show_obj.source_end_counts = self._source_end_counts
+
+    def _source_end_counts(self, sid: str) -> list[int]:
+        """`ended_count` of every media source shown by a sequence (Autopilot "Source")."""
+        seq = self.ctl.project.sequences.get(sid)
+        if seq is None:
+            return []
+        shapes = self.ctl.project.maps[seq.map_id].shapes
+        ids = {st.media_id for g in seq.groups for shid in g.shape_ids if shid in shapes
+               for st in shapes[shid].effects.values() if st.enabled and st.media_id}
+        srcs = [self.ctl.media.get(m) for m in sorted(ids)]
+        return [s.ended_count for s in srcs if s is not None and s.kind == "video"]
+
     def _rebuild_show(self) -> None:
         self.show_obj = Show(self.ctl.project)
+        self._wire_sequence_audio()
         self.timeline.show_obj = self.show_obj
         self.timeline.ruler.show_obj = self.show_obj
         self.audio_tempo_panel.show_obj = self.show_obj

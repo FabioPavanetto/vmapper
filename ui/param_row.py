@@ -81,9 +81,11 @@ class ParamRow(QWidget):
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
         self.spin = _spin(lo, hi, _scalar(param.value, lo), 0 if is_int else 3)
         self.spin.setEnabled(param.mode is AnimMode.FIXED)
         self.spin.valueChanged.connect(self._on_spin)
+        self.spin.setMinimumWidth(44)
         lay.addWidget(self.spin, 1)
 
         # Inline animation-mode picker: Fixed keeps the spin box in control; any
@@ -92,6 +94,10 @@ class ParamRow(QWidget):
         # the "..." button next to it still opens AnimateDialog for the advanced
         # fields (explicit left/right, Beats/Seconds sync, tempo, phase, invert).
         self.mode_combo = QComboBox()
+        # size to a short width rather than the longest mode name, so the row can shrink
+        # with a narrow panel (the full name is still shown in the open list)
+        self.mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.mode_combo.setMinimumContentsLength(3)
         for m in AnimMode:
             self.mode_combo.addItem(m.value, m)
         self.mode_combo.setCurrentIndex([m for m in AnimMode].index(param.mode))

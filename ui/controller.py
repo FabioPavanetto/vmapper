@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
+from vmapper.core.analysis import AudioAnalyzer
+from vmapper.core.audio import SequenceAudio, TimelineAudio
 from vmapper.core.geometry import Point, bbox, circle_bezier, edge_midpoint, regular_polygon
 from vmapper.core.media import MediaLibrary
 from vmapper.core.model import Group, Map, Project, Sequence, Shape
@@ -56,6 +58,7 @@ TOOLS = ("select", "rectangle", "ellipse", "triangle", "pen", "grid")
 
 class SceneController(QObject):
     projectChanged = Signal()
+    sequencesChanged = Signal()          # sequences / grid / tabs changed (Sequencer)
     sequenceChanged = Signal(str)
     shapesChanged = Signal()           # geometry/visibility/order changed
     selectionChanged = Signal()
@@ -73,6 +76,11 @@ class SceneController(QObject):
         self._undo = UndoStack()
         self._coalescing = False       # suppress snapshots during a continuous drag
         self.media = MediaLibrary()
+        self.timeline_audio = TimelineAudio(lambda: self._project)
+        self.projectChanged.connect(self.timeline_audio.reload)
+        self.sequence_audio = SequenceAudio(lambda: self._project)
+        self.projectChanged.connect(self.sequence_audio.reload)
+        self.audio_analyzer = AudioAnalyzer(lambda: self._project, self.timeline_audio, self.sequence_audio)
         # Any structural change (disabling a Media effect, deleting its shape, loading a
         # different project, undo/redo) can orphan a camera/video/Syphon/NDI source; GC it
         # from both signals so every path that touches shapes or swaps the project is covered.
@@ -186,6 +194,115 @@ class SceneController(QObject):
         self._selection.clear()
         self.sequenceChanged.emit(sid)
         self.selectionChanged.emit()
+
+    # ---- sequencer (tiles, tabs) -----------------------------------------
+    def _sequences_changed(self) -> None:
+        self.sequencesChanged.emit()
+        self.shapesChanged.emit()          # tiles + timeline cues repaint
+
+    def new_sequence_at(self, coord: tuple[int, int], blank: bool = False) -> Sequence:
+        """New sequence in an empty cell of the current tab; it becomes the edited one.
+        It starts as a copy of the sequence being edited (objects, groups, effects,
+        transition, audio...), unless `blank`."""
+        self.begin_change()
+        if blank:
+            seq = self._project.add_sequence(coord=coord)
+        else:
+            seq = self._project.clone_sequence_data(self.sequence.to_json(), self._project.next_sequence_name(),
+                                                    coord=coord)
+        self.set_sequence(seq.id)
+        self._sequences_changed()
+        return seq
+
+    def duplicate_sequence(self, sid: str) -> Sequence:
+        self.begin_change()
+        seq = self._project.duplicate_sequence(sid)
+        self._sequences_changed()
+        return seq
+
+    def delete_sequence(self, sid: str) -> bool:
+        """Remove a sequence (never the last one). False if refused."""
+        if sid not in self._project.sequences or len(self._project.sequences) <= 1:
+            return False
+        self.begin_change()
+        if sid == self._sequence_id:
+            self.set_sequence(next(s for s in self._project.sequences if s != sid))
+        self._project.remove_sequence(sid)
+        self._sequences_changed()
+        return True
+
+    def paste_sequence(self, data: dict, coord: tuple[int, int]) -> Sequence:
+        """Paste a copied sequence (its JSON) as a new, independent sequence into an empty cell."""
+        self.begin_change()
+        seq = self._project.clone_sequence_data(data, data.get("name") or self._project.next_sequence_name(),
+                                                coord=coord)
+        self._sequences_changed()
+        return seq
+
+    def move_sequence(self, sid: str, coord: tuple[int, int]) -> None:
+        """Move a tile to a cell of the current tab (swapping with whatever is there);
+        from another tab it simply moves over (cut & paste between tabs)."""
+        src = self._project.grid_of(sid)
+        dst = self._project.grid
+        if src is None:
+            return
+        self.begin_change()
+        if src is dst:
+            src.swap(src.coord_of(sid), coord)
+        else:
+            other = dst.cells.get(coord)
+            old = src.coord_of(sid)
+            del src.cells[old]
+            if other is not None:
+                del dst.cells[coord]
+                src.cells[old] = other
+            dst.cells[coord] = sid
+        self._sequences_changed()
+
+    def set_draft(self, sid: str, draft: bool) -> None:
+        self.begin_change()
+        self._project.sequences[sid].draft = draft
+        self._sequences_changed()
+
+    def grid_edit(self, op: str, index: int) -> bool:
+        """insert_row / insert_column / delete_row / delete_column on the current tab.
+        Deleting is refused unless that row/column is empty (never deletes sequences)."""
+        g = self._project.grid
+        if op == "delete_row" and (g.rows <= 1 or any(r == index for r, _ in g.cells)):
+            return False
+        if op == "delete_column" and (g.cols <= 1 or any(c == index for _, c in g.cells)):
+            return False
+        self.begin_change()
+        getattr(g, op)(index)
+        self._sequences_changed()
+        return True
+
+    def add_tab(self) -> None:
+        self.begin_change()
+        self._project.add_grid()
+        self._project.active_grid = len(self._project.grids) - 1
+        self._sequences_changed()
+
+    def set_tab(self, index: int) -> None:
+        if 0 <= index < len(self._project.grids) and index != self._project.active_grid:
+            self._project.active_grid = index
+            self._sequences_changed()
+
+    def rename_tab(self, index: int, name: str) -> None:
+        self.begin_change()
+        self._project.grids[index].name = name
+        self._sequences_changed()
+
+    def remove_tab(self, index: int) -> bool:
+        """Only an empty tab can be removed, and never the last one."""
+        grids = self._project.grids
+        if len(grids) <= 1 or grids[index].cells:
+            return False
+        self.begin_change()
+        del grids[index]
+        self._project.active_grid = min(self._project.active_grid, len(grids) - 1)
+        self._sequences_changed()
+        return True
 
     # ---- tool / group ---------------------------------------------------
     def set_tool(self, tool: str) -> None:

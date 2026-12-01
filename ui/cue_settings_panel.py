@@ -9,14 +9,15 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QVBoxLayout, QWidget)
 
-from vmapper.core.model import CUE_ACTIONS, Cue
+from vmapper.core.model import CUE_ACTIONS, JUMP_TO_START, Cue
 from vmapper.ui.controller import SceneController
 
-SWATCHES = ["#8b5cf6", "#3b82f6", "#22c55e", "#eab308", "#ef4444", "#ff9f0a"]
+SWATCHES = ["#8b5cf6", "#3b82f6", "#22c55e", "#eab308", "#ef4444", "#ff9f0a", "#ec4899"]
 
 
 class CueSettingsPanel(QWidget):
     deleted = Signal()
+    changed = Signal()          # a field of the cue changed -> the timeline repaints
 
     def __init__(self, controller: SceneController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -46,12 +47,16 @@ class CueSettingsPanel(QWidget):
             b.clicked.connect(lambda _c=False, c=hexcolor: self._apply_color(c))
             crow.addWidget(b)
             self._color_btns.append(b)
+        self.auto_color = QPushButton("Auto")
+        self.auto_color.setToolTip("Use the colour of the sequence this cue plays")
+        self.auto_color.clicked.connect(lambda: self._apply_color(None))
+        crow.addWidget(self.auto_color)
         form.addRow("Color", colors)
 
         self.timestamp = QDoubleSpinBox()
         self.timestamp.setRange(0.0, 24 * 3600.0)
         self.timestamp.setSuffix(" s")
-        self.timestamp.setDecimals(2)
+        self.timestamp.setDecimals(3)
         self.timestamp.valueChanged.connect(self._apply_timestamp)
         form.addRow("Timestamp", self.timestamp)
 
@@ -114,6 +119,7 @@ class CueSettingsPanel(QWidget):
             self.target.setCurrentIndex(max(0, idx))
         elif self.cue.action == "JumpToCue":
             self.target.setEnabled(True)
+            self.target.addItem("Start", JUMP_TO_START)
             for c in self.ctl.project.cues:
                 if c.id != self.cue.id:
                     self.target.addItem(c.name or f"Cue @ {c.timestamp:.1f}s", c.id)
@@ -127,9 +133,10 @@ class CueSettingsPanel(QWidget):
         if self.cue is not None:
             self.cue.name = self.name.text()
 
-    def _apply_color(self, hexcolor: str) -> None:
+    def _apply_color(self, hexcolor: str | None) -> None:
         if self.cue is not None:
             self.cue.color = hexcolor
+            self.changed.emit()
 
     def _apply_timestamp(self, v: float) -> None:
         if self.cue is not None and not self._loading:
@@ -145,6 +152,8 @@ class CueSettingsPanel(QWidget):
         self.cue.action = action
         self.duration.setEnabled(action == "PlaySequence")
         self._refresh_target()
+        if self.target.isEnabled():
+            self._apply_target(self.target.currentIndex())   # commit the combo's visible choice
 
     def _apply_target(self, idx: int) -> None:
         if self.cue is None or self._loading or idx < 0:

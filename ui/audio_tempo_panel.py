@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar, QPushButton,
+from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QProgressBar, QPushButton,
                                QSlider, QVBoxLayout, QWidget)
 
 from vmapper.core.playback import Show
@@ -38,14 +38,28 @@ class AudioTempoPanel(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
-        outer.addWidget(QLabel("Audio Analysis & Tempo"))
+        head = QHBoxLayout()
+        head.addWidget(QLabel("Audio Analysis & Tempo"), 1)
+        self.analysis_on = QCheckBox("On")
+        self.analysis_on.setToolTip("Analyse the audio playing on the Timeline and Sequences")
+        self.analysis_on.setChecked(controller.project.audio_analysis.enabled)
+        self.analysis_on.toggled.connect(lambda on: setattr(self.ctl.project.audio_analysis, "enabled", on))
+        head.addWidget(self.analysis_on)
+        self.settings_btn = QPushButton("\u2699")
+        self.settings_btn.setFixedWidth(30)
+        self.settings_btn.setToolTip("Audio Analysis settings")
+        self.settings_btn.clicked.connect(self.open_settings)
+        head.addWidget(self.settings_btn)
+        outer.addLayout(head)
+        self._dialog = None
 
         gain_row = QHBoxLayout()
         gain_row.addWidget(QLabel("Gain"))
         self.gain_slider = QSlider(Qt.Orientation.Horizontal)
         self.gain_slider.setRange(0, 200)
-        self.gain_slider.setValue(100)
-        self.gain_slider.valueChanged.connect(lambda v: setattr(self, "gain", v / 100.0))
+        self.gain_slider.setValue(int(round(controller.project.audio_analysis.gain * 100)))
+        self.gain = controller.project.audio_analysis.gain
+        self.gain_slider.valueChanged.connect(self._on_gain)
         gain_row.addWidget(self.gain_slider)
         outer.addLayout(gain_row)
 
@@ -83,6 +97,17 @@ class AudioTempoPanel(QWidget):
         bpm_row.addWidget(self.resync_btn)
         outer.addLayout(bpm_row)
 
+    def _on_gain(self, v: int) -> None:
+        self.gain = v / 100.0
+        self.ctl.project.audio_analysis.gain = self.gain      # Show.clock() applies it to the levels
+
+    def open_settings(self) -> None:
+        from vmapper.ui.audio_analysis_dialog import AudioAnalysisDialog
+        if self._dialog is None:
+            self._dialog = AudioAnalysisDialog(self.ctl, self)
+        self._dialog.show()
+        self._dialog.raise_()
+
     def _on_tap(self) -> None:
         now = time.monotonic()
         if self._taps and now - self._taps[-1] > 2.0:
@@ -96,6 +121,16 @@ class AudioTempoPanel(QWidget):
 
     def refresh(self) -> None:
         """Called once per frame: pull the live Show.audio levels into the meters."""
+        cfg = self.ctl.project.audio_analysis
+        if self.analysis_on.isChecked() != cfg.enabled:
+            self.analysis_on.blockSignals(True)
+            self.analysis_on.setChecked(cfg.enabled)
+            self.analysis_on.blockSignals(False)
+        if abs(self.gain - cfg.gain) > 1e-6:                  # e.g. a different project was loaded
+            self.gain_slider.blockSignals(True)
+            self.gain_slider.setValue(int(round(cfg.gain * 100)))
+            self.gain_slider.blockSignals(False)
+            self.gain = cfg.gain
         b, m, h = self.show_obj.audio
         self.bass.setValue(int(min(1.0, b * self.gain) * 100))
         self.mid.setValue(int(min(1.0, m * self.gain) * 100))

@@ -131,8 +131,12 @@ class EffectsPanel(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        # content always follows the panel's width (tiles wrap, fields shrink) instead of
+        # forcing a sideways scroll / a wider panel
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._detail = QWidget()
         self._detail_layout = QVBoxLayout(self._detail)
+        self._detail_layout.setContentsMargins(2, 2, 2, 2)
         self._detail_layout.addStretch(1)
         scroll.setWidget(self._detail)
         outer.addWidget(scroll, 1)
@@ -242,9 +246,11 @@ class EffectsPanel(QWidget):
 
         color_section = CollapsibleSection("Color")
         color_form = QFormLayout()
+        color_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # label above when narrow
         color_section.content_layout.addLayout(color_form)
         params_section = CollapsibleSection("Parameters")
         params_form = QFormLayout()
+        params_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # label above when narrow
         params_section.content_layout.addLayout(params_form)
         has_color = has_params = False
         for u in effect.uniforms:
@@ -272,19 +278,17 @@ class EffectsPanel(QWidget):
         """Icon+label tiles, one per effect variant in this category, exclusive-
         checked on the currently chosen one -- the reference app's picker, instead
         of the previous row of text-only chips."""
-        host = QWidget()
-        grid = QGridLayout(host)
-        grid.setContentsMargins(0, 0, 0, 6)
-        grid.setSpacing(4)
+        from vmapper.ui.flow_layout import flow_host
+        host, flow = flow_host(4)            # wraps to the panel's width: no sideways scrolling
+        flow.setContentsMargins(0, 0, 0, 6)
         group = QButtonGroup(host)
         group.setExclusive(True)
-        cols = 4
-        for i, e in enumerate(effects):
+        for e in effects:
             tile = _VariantTile(e.id, e.label, icons.effect_icon(e.id, cat, "#cfcfcf"))
             tile.setChecked(e.id == state.effect)
             tile.toggled.connect(lambda on, eid=e.id: self._on_effect(state, eid) if on else None)
             group.addButton(tile)
-            grid.addWidget(tile, i // cols, i % cols)
+            flow.addWidget(tile)
         return host
 
     def _duplications_section(self, state) -> QWidget:
@@ -294,6 +298,7 @@ class EffectsPanel(QWidget):
         innermost copy -- see `CategoryState`/`SceneView.render()`."""
         section = CollapsibleSection("Duplications", expanded=state.instances > 1)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         section.content_layout.addLayout(form)
 
         number = QSpinBox()
