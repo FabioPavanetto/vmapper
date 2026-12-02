@@ -520,3 +520,152 @@ def effect_icon(effect_id: str, category: str, color: str = "#e6e6e6") -> QIcon:
     shaders, which have no fixed id to key an icon on)."""
     fn = EFFECT_ICONS.get(effect_id) or CATEGORY_ICONS.get(category, icon_cat_plain)
     return fn(color)
+
+
+# ---------------------------------------------------------------- scene rectangle (green toolbar)
+def icon_scene_size(color: str = "#39ff14") -> QIcon:
+    """Rectangle with a dimension arrow under it (scene size in cm)."""
+    def draw(qp: QPainter, s: int) -> None:
+        qp.drawRect(QRectF(s * 0.18, s * 0.16, s * 0.64, s * 0.44))
+        y = s * 0.8
+        qp.drawLine(QPointF(s * 0.18, y), QPointF(s * 0.82, y))
+        for x, d in ((s * 0.18, 1), (s * 0.82, -1)):
+            qp.drawLine(QPointF(x, y), QPointF(x + d * s * 0.1, y - s * 0.07))
+            qp.drawLine(QPointF(x, y), QPointF(x + d * s * 0.1, y + s * 0.07))
+    return _canvas(draw, color)
+
+
+def icon_scene_show(color: str = "#39ff14") -> QIcon:
+    """Dashed rectangle with corner handles (show / hide the scene rectangle)."""
+    def draw(qp: QPainter, s: int) -> None:
+        pen = qp.pen()
+        pen.setStyle(Qt.PenStyle.DashLine)
+        qp.setPen(pen)
+        qp.drawRect(QRectF(s * 0.22, s * 0.26, s * 0.56, s * 0.48))
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.setBrush(QColor(color))
+        for x, y in ((0.22, 0.26), (0.78, 0.26), (0.78, 0.74), (0.22, 0.74)):
+            qp.drawRect(QRectF(s * x - 2, s * y - 2, 4, 4))
+    return _canvas(draw, color)
+
+
+def _magnifier(qp: QPainter, s: int) -> None:
+    qp.drawEllipse(QRectF(s * 0.16, s * 0.16, s * 0.5, s * 0.5))
+    qp.drawLine(QPointF(s * 0.6, s * 0.6), QPointF(s * 0.84, s * 0.84))
+
+
+def icon_zoom_in(color: str = "#39ff14") -> QIcon:
+    def draw(qp: QPainter, s: int) -> None:
+        _magnifier(qp, s)
+        qp.drawLine(QPointF(s * 0.29, s * 0.41), QPointF(s * 0.53, s * 0.41))
+        qp.drawLine(QPointF(s * 0.41, s * 0.29), QPointF(s * 0.41, s * 0.53))
+    return _canvas(draw, color)
+
+
+def icon_zoom_out(color: str = "#39ff14") -> QIcon:
+    def draw(qp: QPainter, s: int) -> None:
+        _magnifier(qp, s)
+        qp.drawLine(QPointF(s * 0.29, s * 0.41), QPointF(s * 0.53, s * 0.41))
+    return _canvas(draw, color)
+
+
+def icon_zoom_fit(color: str = "#39ff14") -> QIcon:
+    """Four corner brackets around a small rectangle (fit the scene in view)."""
+    def draw(qp: QPainter, s: int) -> None:
+        a, b, l = s * 0.14, s * 0.86, s * 0.2
+        for x, y, dx, dy in ((a, a, 1, 1), (b, a, -1, 1), (b, b, -1, -1), (a, b, 1, -1)):
+            qp.drawLine(QPointF(x, y), QPointF(x + dx * l, y))
+            qp.drawLine(QPointF(x, y), QPointF(x, y + dy * l))
+        qp.drawRect(QRectF(s * 0.34, s * 0.38, s * 0.32, s * 0.24))
+    return _canvas(draw, color)
+
+
+def icon_center(color: str = "#39ff14") -> QIcon:
+    """Crosshair target (centre the scene in the panel)."""
+    def draw(qp: QPainter, s: int) -> None:
+        qp.drawEllipse(QRectF(s * 0.26, s * 0.26, s * 0.48, s * 0.48))
+        qp.drawLine(QPointF(s * 0.5, s * 0.1), QPointF(s * 0.5, s * 0.34))
+        qp.drawLine(QPointF(s * 0.5, s * 0.66), QPointF(s * 0.5, s * 0.9))
+        qp.drawLine(QPointF(s * 0.1, s * 0.5), QPointF(s * 0.34, s * 0.5))
+        qp.drawLine(QPointF(s * 0.66, s * 0.5), QPointF(s * 0.9, s * 0.5))
+        qp.setBrush(QColor(color))
+        qp.drawEllipse(QPointF(s * 0.5, s * 0.5), 1.5, 1.5)
+    return _canvas(draw, color)
+
+
+def icon_scene_reset(color: str = "#39ff14") -> QIcon:
+    """A skewed quad snapping back to a rectangle (undo the scene deformation)."""
+    def draw(qp: QPainter, s: int) -> None:
+        pen = qp.pen()
+        pen.setStyle(Qt.PenStyle.DotLine)
+        qp.setPen(pen)
+        qp.drawPolygon([QPointF(s * 0.12, s * 0.22), QPointF(s * 0.7, s * 0.12),
+                        QPointF(s * 0.62, s * 0.62), QPointF(s * 0.2, s * 0.52)])
+        pen.setStyle(Qt.PenStyle.SolidLine)
+        qp.setPen(pen)
+        qp.drawRect(QRectF(s * 0.34, s * 0.4, s * 0.52, s * 0.44))
+    return _canvas(draw, color)
+
+
+def icon_scene_clip(color: str = "#39ff14") -> QIcon:
+    """Rectangle with hatching all around it (the output shows only the inside)."""
+    def draw(qp: QPainter, s: int) -> None:
+        thin = QPen(QColor(color))
+        thin.setWidthF(1.0)
+        qp.setPen(thin)
+        for i in range(-4, 6):
+            x = s * 0.2 * i
+            qp.drawLine(QPointF(x, s), QPointF(x + s, 0))
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.setBrush(QColor("#141414"))
+        qp.drawRect(QRectF(s * 0.26, s * 0.3, s * 0.48, s * 0.4))
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.6)
+        qp.setPen(pen)
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        qp.drawRect(QRectF(s * 0.26, s * 0.3, s * 0.48, s * 0.4))
+    return _canvas(draw, color)
+
+
+# ---------------------------------------------------------------- object tools (top bar, right)
+def icon_detect(color: str = "#39c0ff") -> QIcon:
+    """A picture frame with two outlined objects found inside it, and a spark."""
+    def draw(qp: QPainter, s: int) -> None:
+        pen = qp.pen()
+        pen.setStyle(Qt.PenStyle.DotLine)
+        qp.setPen(pen)
+        qp.drawRect(QRectF(s * 0.08, s * 0.2, s * 0.72, s * 0.7))
+        pen.setStyle(Qt.PenStyle.SolidLine)
+        qp.setPen(pen)
+        qp.drawRect(QRectF(s * 0.18, s * 0.46, s * 0.24, s * 0.34))
+        qp.drawPolygon([QPointF(s * 0.5, s * 0.8), QPointF(s * 0.7, s * 0.8), QPointF(s * 0.6, s * 0.52)])
+        for a, b in (((0.82, 0.04), (0.82, 0.3)), ((0.69, 0.17), (0.95, 0.17))):
+            qp.drawLine(QPointF(s * a[0], s * a[1]), QPointF(s * b[0], s * b[1]))
+    return _canvas(draw, color)
+
+
+def icon_merge(color: str = "#39c0ff") -> QIcon:
+    """Two overlapping squares becoming one outline."""
+    def draw(qp: QPainter, s: int) -> None:
+        path = QPainterPath()
+        path.addRect(QRectF(s * 0.12, s * 0.14, s * 0.46, s * 0.46))
+        other = QPainterPath()
+        other.addRect(QRectF(s * 0.42, s * 0.4, s * 0.46, s * 0.46))
+        qp.setBrush(QColor(color).darker(260))
+        qp.drawPath(path.united(other))
+    return _canvas(draw, color)
+
+
+def icon_split(color: str = "#39c0ff") -> QIcon:
+    """A square cut in two by a diagonal line."""
+    def draw(qp: QPainter, s: int) -> None:
+        qp.drawPolygon([QPointF(s * 0.1, s * 0.2), QPointF(s * 0.5, s * 0.2), QPointF(s * 0.34, s * 0.8),
+                        QPointF(s * 0.1, s * 0.8)])
+        qp.drawPolygon([QPointF(s * 0.62, s * 0.2), QPointF(s * 0.9, s * 0.2), QPointF(s * 0.9, s * 0.8),
+                        QPointF(s * 0.46, s * 0.8)])
+        pen = qp.pen()
+        pen.setStyle(Qt.PenStyle.DashLine)
+        pen.setWidthF(1.0)
+        qp.setPen(pen)
+        qp.drawLine(QPointF(s * 0.6, s * 0.04), QPointF(s * 0.36, s * 0.96))
+    return _canvas(draw, color)

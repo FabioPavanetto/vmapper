@@ -136,6 +136,15 @@ class Shape:
     def _seed_handle(self, index: int) -> None:
         n = len(self.points)
         prev, nxt = self.points[(index - 1) % n], self.points[(index + 1) % n]
+        if self.kind == "grid" and n == grid_point_count(self.grid_rows, self.grid_cols):
+            # a grid point's neighbours are along its grid lines, not the next list entry
+            from vmapper.core.geometry import grid_handle_roles, grid_neighbour
+            d_out, d_in = grid_handle_roles(self.grid_rows, self.grid_cols, index)
+            a = grid_neighbour(self.grid_rows, self.grid_cols, index, d_in)
+            b = grid_neighbour(self.grid_rows, self.grid_cols, index, d_out)
+            p = self.points[index]
+            prev = self.points[a] if a is not None else p
+            nxt = self.points[b] if b is not None else p
         dx, dy = nxt[0] - prev[0], nxt[1] - prev[1]
         length = math.hypot(dx, dy)
         if length < 1e-9:
@@ -170,6 +179,10 @@ class Shape:
                                                new_rows, new_cols)
         else:
             self._upgrade_legacy_grid_points(new_rows, new_cols)
+        if (new_rows, new_cols) != (self.grid_rows, self.grid_cols):
+            # point indices changed meaning: per-point curve settings no longer line up
+            self.tangent_mode = []
+            self.handles = []
         self.grid_rows, self.grid_cols = new_rows, new_cols
         self._sync_tangents()
 
@@ -362,6 +375,18 @@ class Sequence:
     # adjustable transition parameters, per transition id: {"wipe_left": {"smoothness": [0.2]}}
     # (kept per id so switching transitions back and forth keeps the earlier settings)
     transition_params: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    # group contents this sequence had on its OTHER maps ({map id: {group id: shape ids}}),
+    # so switching the sequence to another map and back restores its groups
+    map_groups: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+
+    def switch_map(self, map_id: str) -> None:
+        if map_id == self.map_id:
+            return
+        self.map_groups[self.map_id] = {g.id: list(g.shape_ids) for g in self.groups}
+        stored = self.map_groups.pop(map_id, {})
+        for g in self.groups:
+            g.shape_ids = list(stored.get(g.id, []))
+        self.map_id = map_id
 
     def group(self, gid: str) -> Group:
         for g in self.groups:
@@ -397,7 +422,8 @@ class Sequence:
                 "transition": self.transition, "transitionDuration": self.transition_duration,
                 "draft": self.draft, "audio": self.audio,
                 "transitionParams": {t: {k: list(v) for k, v in ps.items()}
-                                     for t, ps in self.transition_params.items() if ps}}
+                                     for t, ps in self.transition_params.items() if ps},
+                "mapGroups": {m: {g: list(ids) for g, ids in gs.items()} for m, gs in self.map_groups.items()}}
 
     @classmethod
     def from_json(cls, d: dict) -> "Sequence":
@@ -406,7 +432,8 @@ class Sequence:
                    {"cut": "none"}.get(d.get("transition", "fade"), d.get("transition", "fade")),
                    float(d.get("transitionDuration", 0.2)), d.get("draft", False), d.get("audio"),
                    {t: {k: [float(x) for x in (v if isinstance(v, list) else [v])] for k, v in ps.items()}
-                    for t, ps in (d.get("transitionParams") or {}).items()})
+                    for t, ps in (d.get("transitionParams") or {}).items()},
+                   {m: {g: list(ids) for g, ids in gs.items()} for m, gs in (d.get("mapGroups") or {}).items()})
 
 
 @dataclass
@@ -684,19 +711,108 @@ class MasterShaderSlot:
 BG_IMAGE_FITS = ("width", "height", "expand", "custom")
 
 
+MEDIA_KINDS = ("image", "video", "camera", "syphon", "ndi")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+
+
+@dataclass
+class MediaItem:
+    """One entry of the project's media library (File > Import Media, or picked in the
+    Sources panel). `path` is the file for image/video, the device id / server / source
+    name for camera / syphon / ndi."""
+    id: str
+    kind: str
+    path: str
+    name: str = ""
+
+    @staticmethod
+    def kind_for_file(path: str) -> str | None:
+        low = path.lower()
+        if low.endswith(VIDEO_EXTS):
+            return "video"
+        if low.endswith(IMAGE_EXTS):
+            return "image"
+        return None
+
+    def to_json(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "path": self.path, "name": self.name}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "MediaItem":
+        return cls(d["id"], d.get("kind", "image"), d.get("path", ""), d.get("name", ""))
+
+
+@dataclass
+class SceneRect:
+    """The real-world area (width x height in cm) the objects are mapped onto, shown as a
+    guide rectangle in the editor. `corners` (TL, TR, BR, BL in canvas 0..1 coords) start
+    as a rectangle with the right proportions and can be dragged into any quad --
+    deforming the objects inside with it."""
+    width_cm: float = 300.0
+    height_cm: float = 200.0
+    corners: list[Point] = field(default_factory=list)
+    visible: bool = True
+    clip_output: bool = True        # the projection shows only what is inside the rectangle
+    cm_per_px: float | None = None  # real-world scale: cm per canvas pixel (sizes follow resizing)
+
+    def ensure(self, canvas: tuple[int, int]) -> "SceneRect":
+        if len(self.corners) != 4:
+            from vmapper.core.geometry import fit_scene_rect
+            self.corners = fit_scene_rect(self.width_cm, self.height_cm, canvas)
+            self.cm_per_px = None
+        if not self.cm_per_px:
+            self.calibrate(canvas)
+        return self
+
+    def measure_px(self, canvas: tuple[int, int]) -> tuple[float, float]:
+        """(width, height) of the quad in canvas pixels: the mean of its top/bottom and
+        left/right edge lengths (exact for a rectangle, sensible for a deformed quad)."""
+        cw, ch = canvas
+        p = [(x * cw, y * ch) for x, y in self.corners]
+
+        def d(a, b):
+            return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+        return (d(p[0], p[1]) + d(p[3], p[2])) / 2, (d(p[0], p[3]) + d(p[1], p[2])) / 2
+
+    def calibrate(self, canvas: tuple[int, int]) -> None:
+        """Fix the cm-per-pixel scale from the current size in cm and the current corners."""
+        w_px, h_px = self.measure_px(canvas)
+        self.cm_per_px = self.width_cm / w_px if w_px > 1e-9 else None
+
+    def update_size_from_corners(self, canvas: tuple[int, int]) -> None:
+        """After the corners moved: the size in cm follows, at the calibrated scale."""
+        if not self.cm_per_px:
+            self.calibrate(canvas)
+            return
+        w_px, h_px = self.measure_px(canvas)
+        self.width_cm = round(w_px * self.cm_per_px, 1)
+        self.height_cm = round(h_px * self.cm_per_px, 1)
+
+    def to_json(self) -> dict:
+        return {"widthCm": self.width_cm, "heightCm": self.height_cm,
+                "corners": [list(c) for c in self.corners], "visible": self.visible,
+                "clipOutput": self.clip_output, "cmPerPx": self.cm_per_px}
+
+    @classmethod
+    def from_json(cls, d: dict) -> "SceneRect":
+        corners = [tuple(map(float, c)) for c in d.get("corners", [])]
+        return cls(float(d.get("widthCm", 300.0)), float(d.get("heightCm", 200.0)),
+                   corners if len(corners) == 4 else [], bool(d.get("visible", True)),
+                   bool(d.get("clipOutput", True)),
+                   float(d["cmPerPx"]) if d.get("cmPerPx") else None)
+
+
 @dataclass
 class BackgroundImage:
-    """View > Show Image / Image Settings...: a reference photo traced over in the
-    editor (never rendered to the output) to prepare a mapping remotely, matching
-    the reference app's background-image feature.
+    """View > Show Image / Image Settings...: a reference photo -- or a live camera
+    (`source == "camera"`) -- traced over in the editor (never rendered to the
+    output). It is placed INSIDE the scene rectangle and follows its deformation, so
+    zooming / distorting the rectangle frames the picture on the real surface.
 
-    - "width"/"height": scaled to match the canvas width/height, aspect kept,
-      centred; recomputed from the *current* canvas size every time (no stored
-      size), so it tracks a later canvas-resolution change automatically.
-    - "expand": stretched to fill the canvas exactly, aspect ignored; same
-      auto-tracking as width/height.
-    - "custom": a fixed size/position in canvas pixels set by the user; does NOT
-      change if the canvas resolution changes later.
+    - "width"/"height": scaled to the rectangle's width/height, aspect kept, centred.
+    - "expand": stretched to fill the rectangle exactly, aspect ignored.
+    - "custom": a fixed size/position in the rectangle's pixels (0,0 = its corner).
     """
     visible: bool = False
     path: str | None = None
@@ -706,22 +822,31 @@ class BackgroundImage:
     custom_x: float = 0.0
     custom_y: float = 0.0
     opacity: float = 1.0
+    source: str = "image"             # "image" (path) | "camera" (camera_id)
+    camera_id: str = ""               # QCameraDevice.id(); "" = the default camera
 
     def __post_init__(self) -> None:
         if self.fit not in BG_IMAGE_FITS:
             raise ValueError(f"unknown background image fit {self.fit!r}")
+        if self.source not in ("image", "camera"):
+            raise ValueError(f"unknown background source {self.source!r}")
+
+    @property
+    def has_content(self) -> bool:
+        return self.source == "camera" or bool(self.path)
 
     def to_json(self) -> dict:
         return {"visible": self.visible, "path": self.path, "fit": self.fit,
                 "customW": self.custom_w, "customH": self.custom_h,
-                "customX": self.custom_x, "customY": self.custom_y, "opacity": self.opacity}
+                "customX": self.custom_x, "customY": self.custom_y, "opacity": self.opacity,
+                "source": self.source, "cameraId": self.camera_id}
 
     @classmethod
     def from_json(cls, d: dict) -> "BackgroundImage":
         return cls(d.get("visible", False), d.get("path"), d.get("fit", "width"),
                    float(d.get("customW", 0.0)), float(d.get("customH", 0.0)),
                    float(d.get("customX", 0.0)), float(d.get("customY", 0.0)),
-                   float(d.get("opacity", 1.0)))
+                   float(d.get("opacity", 1.0)), d.get("source", "image"), d.get("cameraId", ""))
 
 
 @dataclass
@@ -750,7 +875,9 @@ class Project:
     output_show_selection_highlight: bool = False
     show_test_card: bool = False
     bg_image: BackgroundImage = field(default_factory=BackgroundImage)
+    scene_rect: SceneRect = field(default_factory=SceneRect)
     master_shaders: list[MasterShaderSlot] = field(default_factory=list)
+    media: dict[str, MediaItem] = field(default_factory=dict)       # media library
 
     # ---- factories -------------------------------------------------------
     @classmethod
@@ -800,6 +927,7 @@ class Project:
         data["id"] = new_id("seq")
         data["name"] = name
         data["draft"] = False
+        data["mapGroups"] = {}          # other maps' shapes are not cloned: start clean there
         if data.get("map") not in self.maps:
             data["map"] = next(iter(self.maps))
         m = self.maps[data["map"]]
@@ -831,6 +959,18 @@ class Project:
         grid = grid or self.grid
         grid.place(seq.id, coord if coord is not None else grid.first_empty())
         return seq
+
+    def add_map(self, name: str | None = None) -> Map:
+        names = {m.name for m in self.maps.values()}
+        n = len(self.maps) + 1
+        while f"Map {n}" in names:
+            n += 1
+        m = Map(new_id("map"), name or f"Map {n}")
+        self.maps[m.id] = m
+        return m
+
+    def map_in_use(self, map_id: str) -> bool:
+        return any(s.map_id == map_id for s in self.sequences.values())
 
     def next_sequence_name(self) -> str:
         names = {s.name for s in self.sequences.values()}
@@ -875,7 +1015,9 @@ class Project:
                 "outputShowCursor": self.output_show_cursor, "outputShowGeometry": self.output_show_geometry,
                 "outputShowSelectionHighlight": self.output_show_selection_highlight,
                 "showTestCard": self.show_test_card, "bgImage": self.bg_image.to_json(),
-                "masterShaders": [s.to_json() for s in self.master_shaders]}
+                "sceneRect": self.scene_rect.to_json(),
+                "masterShaders": [s.to_json() for s in self.master_shaders],
+                "media": [m.to_json() for m in self.media.values()]}
 
     @classmethod
     def from_json(cls, d: dict) -> "Project":
@@ -914,9 +1056,11 @@ class Project:
         p.output_show_selection_highlight = bool(d.get("outputShowSelectionHighlight", False))
         p.show_test_card = bool(d.get("showTestCard", False))
         p.bg_image = BackgroundImage.from_json(d.get("bgImage", {}))
+        p.scene_rect = SceneRect.from_json(d.get("sceneRect", {}))
         p.master_shaders = [MasterShaderSlot.from_json(s) for s in d.get("masterShaders", [])]
+        p.media = {m.id: m for m in (MediaItem.from_json(x) for x in d.get("media", []))}
         all_ids = list(p.maps) + list(p.sequences) + [g.id for s in p.sequences.values() for g in s.groups] + \
-            [sh for m in p.maps.values() for sh in m.shapes] + [c.id for c in p.cues] + [g.id for g in p.grids]
+            [sh for m in p.maps.values() for sh in m.shapes] + [c.id for c in p.cues] + [g.id for g in p.grids] + list(p.media)
         _bump_ids(all_ids)
         return p
 

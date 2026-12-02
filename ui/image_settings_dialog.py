@@ -1,13 +1,12 @@
-"""View > Image Settings...: reference-photo background to trace shapes over
-(HeavyM's "L'immagine di sfondo" feature). Lets the user pick a .jpg/.png/.bmp
-(PNG transparency supported, since we delegate to QImage) and choose how it's
-placed on the canvas:
+"""View > Image Settings...: background to trace shapes over -- a .jpg/.png/.bmp
+(PNG transparency supported, since we delegate to QImage) or, unlike the reference
+app, a live camera connected to the computer. Either is placed INSIDE the scene
+rectangle (and follows its deformation, so dragging the rectangle's corners zooms /
+distorts the picture to line it up with the real surface):
 
-- Fit to width / Fit to height: scaled keeping aspect, centred, recomputed from
-  the *current* canvas resolution every time it's drawn.
-- Expand: stretched to fill the canvas exactly, aspect ignored.
-- Custom: a fixed width/height/position in canvas pixels (optionally aspect
-  locked while editing), unaffected by later canvas-resolution changes.
+- Fit to width / Fit to height: scaled keeping aspect, centred in the rectangle.
+- Expand: stretched to fill the rectangle exactly, aspect ignored.
+- Custom: a fixed width/height/position in the rectangle's pixels.
 
 Edits only apply on OK, matching the reference ("Fai clic su OK per applicare le
 modifiche oppure su Annulla per uscire dalla finestra senza salvarle").
@@ -16,17 +15,17 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QSlider,
                                QVBoxLayout, QWidget)
 
 from vmapper.core.model import BackgroundImage, Project
 
 FIT_LABELS = [
-    ("width", "Fit to width (centred, keeps aspect, tracks canvas width)"),
-    ("height", "Fit to height (centred, keeps aspect, tracks canvas height)"),
-    ("expand", "Expand (fills the canvas exactly, aspect ignored)"),
-    ("custom", "Custom (fixed size and position in canvas pixels)"),
+    ("width", "Fit to width (centred in the scene rectangle, keeps aspect)"),
+    ("height", "Fit to height (centred in the scene rectangle, keeps aspect)"),
+    ("expand", "Expand (fills the scene rectangle exactly, aspect ignored)"),
+    ("custom", "Custom (fixed size and position in the rectangle's pixels)"),
 ]
 
 
@@ -39,6 +38,31 @@ class ImageSettingsDialog(QDialog):
         self._image_size = (0, 0)
 
         root = QVBoxLayout(self)
+        src_row = QHBoxLayout()
+        self.src_image = QRadioButton("Image file")
+        self.src_camera = QRadioButton("Camera")
+        self.src_image.setChecked(bg.source != "camera")
+        self.src_camera.setChecked(bg.source == "camera")
+        src_group = QButtonGroup(self)
+        src_group.addButton(self.src_image)
+        src_group.addButton(self.src_camera)
+        src_row.addWidget(QLabel("Source"))
+        src_row.addWidget(self.src_image)
+        src_row.addWidget(self.src_camera)
+        src_row.addStretch(1)
+        root.addLayout(src_row)
+
+        cam_row = QHBoxLayout()
+        self.camera_combo = QComboBox()
+        self.camera_combo.setMinimumWidth(260)
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(lambda: self._fill_cameras(self.camera_combo.currentData()))
+        cam_row.addWidget(self.camera_combo, 1)
+        cam_row.addWidget(refresh)
+        self._camera_row = _wrap(cam_row)
+        root.addWidget(self._camera_row)
+        self._fill_cameras(bg.camera_id)
+
         file_row = QHBoxLayout()
         self.path_edit = QLineEdit(bg.path or "")
         self.path_edit.setReadOnly(True)
@@ -46,7 +70,9 @@ class ImageSettingsDialog(QDialog):
         browse.clicked.connect(self._browse)
         file_row.addWidget(self.path_edit, 1)
         file_row.addWidget(browse)
-        root.addLayout(file_row)
+        self._file_row = _wrap(file_row)
+        root.addWidget(self._file_row)
+        self.src_image.toggled.connect(self._update_source_enabled)
 
         self.preview = QLabel()
         self.preview.setFixedHeight(140)
@@ -125,6 +151,27 @@ class ImageSettingsDialog(QDialog):
         if bg.path:
             self._load_preview(bg.path)
         self._update_custom_enabled()
+        self._update_source_enabled()
+
+    def _fill_cameras(self, select: str | None = None) -> None:
+        from vmapper.ui.background_camera import camera_devices
+        self.camera_combo.clear()
+        self.camera_combo.addItem("Default camera", "")
+        for dev_id, name in camera_devices():
+            self.camera_combo.addItem(name, dev_id)
+        i = self.camera_combo.findData(select if select is not None else "")
+        self.camera_combo.setCurrentIndex(max(i, 0))
+
+    def _update_source_enabled(self) -> None:
+        image = self.src_image.isChecked()
+        self._file_row.setEnabled(image)
+        self._camera_row.setEnabled(not image)
+        if not image:
+            self.preview.setText("Live camera: shown inside the scene rectangle")
+        elif self.path_edit.text():
+            self._load_preview(self.path_edit.text())
+        else:
+            self.preview.setText("")
 
     def _browse(self) -> None:
         name, _ = QFileDialog.getOpenFileName(self, "Choose background image", "",
@@ -181,7 +228,9 @@ class ImageSettingsDialog(QDialog):
             fit=self._selected_fit(),
             custom_w=self.custom_w.value(), custom_h=self.custom_h.value(),
             custom_x=self.custom_x.value(), custom_y=self.custom_y.value(),
-            opacity=self.opacity.value() / 100.0)
+            opacity=self.opacity.value() / 100.0,
+            source="camera" if self.src_camera.isChecked() else "image",
+            camera_id=self.camera_combo.currentData() or "")
         self.accept()
 
 

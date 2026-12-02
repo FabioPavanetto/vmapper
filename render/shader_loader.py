@@ -21,6 +21,27 @@ from typing import Any
 SHADER_DIR = Path(__file__).parent / "shaders"
 EFFECT_DIR = SHADER_DIR / "effects"
 
+
+def app_data_dir() -> Path | None:
+    """The user's writable vmapper folder in the packaged app (whose own folder is
+    read-only and signed): ~/Library/Application Support/vmapper on macOS, or the
+    platform equivalent. None when running from source (data stays in the package)."""
+    import sys
+    if not getattr(sys, "frozen", False):
+        return None
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif sys.platform.startswith("win"):
+        import os
+        base = Path(os.environ.get("APPDATA", Path.home()))
+    else:
+        base = Path.home() / ".local" / "share"
+    return base / "vmapper"
+
+
+# imported ISF shaders (kept apart from the bundled ones)
+USER_EFFECTS_DIR = (app_data_dir() or SHADER_DIR) / "user_effects"
+
 # (components, std140 alignment, std140 size)
 _TYPES: dict[str, tuple[int, int, int]] = {
     "float": (1, 4, 4),

@@ -99,9 +99,9 @@ def _shader_dirs() -> tuple:
     """Every directory that can hold a user- or app-supplied ISF shader: bundled
     generators/filters plus their `user_effects/` counterparts (imported via the
     single "Shaders" library/panel -- see `shaders_browser_dialog.py`)."""
-    base = sl.SHADER_DIR
-    return (base / "generative", base / "user_effects" / "generative",
-           base / "filters", base / "user_effects" / "filters")
+    base, user = sl.SHADER_DIR, sl.USER_EFFECTS_DIR
+    return (base / "generative", user / "generative",
+           base / "filters", user / "filters")
 
 
 def _discover_isf(dirs: tuple, category: str) -> dict[str, sl.Effect]:
@@ -154,7 +154,7 @@ def _master_effects() -> dict[str, sl.Effect]:
 class SceneView(QRhiWidget):
     def __init__(self, project: Project, sequence_id: str | None = None, animate: bool = True,
                  fixed_time: float | None = None, show=None, media=None, warp: bool = False,
-                 parent=None) -> None:
+                 clip_to_scene: bool = False, parent=None) -> None:
         super().__init__(parent)
         self.project = project
         self.sequence_id = sequence_id or next(iter(project.sequences))
@@ -163,6 +163,7 @@ class SceneView(QRhiWidget):
         self._show = show            # optional vmapper.core.playback.Show (live playback)
         self._media = media          # optional vmapper.core.media.MediaLibrary
         self._warp = warp            # apply project.warp through an offscreen pass
+        self._clip_to_scene = clip_to_scene   # output: show only the inside of the scene rectangle
         self._t0 = time.monotonic()
         self._res: dict = {}
         self._pipelines: dict[str, object] = {}
@@ -170,10 +171,16 @@ class SceneView(QRhiWidget):
         self._textures: dict[str, tuple] = {}   # media_id -> (QRhiTexture, size, signature)
         self._mat_textures: dict[str, object] = {}   # material name -> QRhiTexture (albedo*AO)
         self._zoom = 1.0
+        self._view_center = (0.5, 0.5)   # canvas point shown at the middle of the widget
         self._post_active = False    # warp or an enabled Master Shader needs an offscreen pass
 
     def set_zoom(self, zoom: float) -> None:
         self._zoom = zoom
+        self.update()
+
+    def set_view(self, zoom: float, center: tuple[float, float]) -> None:
+        self._zoom = zoom
+        self._view_center = (float(center[0]), float(center[1]))
         self.update()
 
     def set_warp_enabled(self, on: bool) -> None:
@@ -185,6 +192,36 @@ class SceneView(QRhiWidget):
 
     def set_media(self, media) -> None:
         self._media = media
+
+    def set_background(self, provider) -> None:
+        """Editor only: `provider()` -> None or (key, (w, h, rgba bytes)) -- the
+        background picture, drawn UNDER every sequence inside the scene rectangle
+        (`key` changes when the picture does, so it's only re-uploaded then)."""
+        self._bg_provider = provider
+        self.update()
+
+    def _background_draws(self, batch, frame, scratch: bool = False) -> list:
+        """Draws for the background picture (see `set_background`), laid out like
+        `project.bg_image` inside the scene rectangle and following its deformation."""
+        provider = getattr(self, "_bg_provider", None)
+        bg = self.project.bg_image
+        if provider is None or not bg.visible or not bg.has_content:
+            return []
+        got = provider()
+        if got is None:
+            return []
+        key, (iw, ih, _data) = got
+        self._bg_current = got
+        built = (self._scratch_pipeline_for if scratch else self._pipeline_for)("media.texture")
+        if built is None:
+            return []
+        state, shape = _background_layer(self.project, iw, ih)
+        if shape is None:
+            return []
+        clock, aspect, mvp_bytes, t, size = frame
+        ctx = (0.5, 0.5, aspect, 0.0, 0.0, 0.0, 0.0, mvp_bytes, clock, 1.0, t, size)
+        return self._draw_entries_for(self.rhi(), batch, shape, state, _effects()["media.texture"],
+                                      built[0], ctx)
 
     def set_sequence(self, sid: str) -> None:
         self.sequence_id = sid
@@ -374,7 +411,7 @@ class SceneView(QRhiWidget):
         rhi, r = self.rhi(), self._res
         if "warp_ps" in r:
             return r["warp_ps"]
-        wp = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, 32)
+        wp = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, WARP_PARAMS_BYTES)
         wp.create()
         srb = rhi.newShaderResourceBindings()   # creation-time-only, to let the pipeline build
         srb.setBindings([
@@ -456,7 +493,8 @@ class SceneView(QRhiWidget):
         t = self._fixed_time if self._fixed_time is not None else time.monotonic() - self._t0
         clock = Clock(seconds=t, beats=t * self.project.bpm / 60.0)
         # letterbox the canvas inside the widget so GPU render matches the editor overlay
-        mvp = rhi.clipSpaceCorrMatrix() * _canvas_matrix(size.width(), size.height(), canvas_aspect, self._zoom)
+        mvp = rhi.clipSpaceCorrMatrix() * _canvas_matrix(size.width(), size.height(), canvas_aspect, self._zoom,
+                                                         self._view_center)
         mvp_bytes = struct.pack("<16f", *mvp.data())
         master = _clamp01(self.project.master_opacity)
         if (self._show is not None and self._show.play_state == "Paused"
@@ -464,7 +502,7 @@ class SceneView(QRhiWidget):
             master = _clamp01(self.project.timeline_pause_opacity)   # Timeline settings: paused override
 
         master_chain = [slot for slot in self.project.master_shaders if slot.enabled]
-        post_active = self._warp or bool(master_chain)
+        post_active = self._warp or bool(master_chain) or self._clip_active()
         if post_active != self._post_active:
             self._pipelines = {}     # per-shape pipelines were built against the old target's rpd
         self._post_active = post_active
@@ -485,7 +523,8 @@ class SceneView(QRhiWidget):
             scratch_rpd = self._canonical_scratch_rpd()
             sides = []
             for key, sid in (("trFrom", from_sid), ("trTo", to_sid)):
-                draws = self._collect_draws(cb, batch, sid, master, frame, scratch=True) if sid else []
+                draws = self._background_draws(batch, frame, scratch=True)
+                draws += self._collect_draws(cb, batch, sid, master, frame, scratch=True) if sid else []
                 sides.append((self._offscreen(key, shared_rpd=scratch_rpd), draws))
             for i, ((tex, rt, _rpd, _sz), draws) in enumerate(sides):
                 self._run_draws(cb, rt, draws, size, batch if i == 0 else None)
@@ -494,7 +533,7 @@ class SceneView(QRhiWidget):
             self._transition_pass(cb, scene_target, size, tr_built, sides[0][0][0], sides[1][0][0],
                                   progress, t, _tid, stored)
         else:
-            draws = []   # (ps, srb, vbuf, count)
+            draws = self._background_draws(batch, frame)   # (ps, srb, vbuf, count); bg first = underneath
             for layer_sid, layer_op in self._render_layers():
                 draws.extend(self._collect_draws(cb, batch, layer_sid, master * layer_op, frame))
             self._run_draws(cb, scene_target, draws, size, batch)
@@ -780,6 +819,31 @@ class SceneView(QRhiWidget):
         cb.draw(len(quad) // 4)
         cb.endPass()
 
+    def _clip_active(self) -> bool:
+        rect = self.project.scene_rect
+        # clip_to_scene="always" (export) ignores the toolbar's clip toggle
+        on = self._clip_to_scene == "always" or (self._clip_to_scene and rect.clip_output)
+        return bool(on) and len(rect.corners) == 4
+
+    def _clip_block(self, size) -> bytes:
+        """quadA, quadB, clipOn for warp.frag: the scene rectangle's corners in the
+        scene texture's uv space (same letterbox / zoom / pan as the scene pass)."""
+        if not self._clip_active():
+            return struct.pack("<12f", *([0.0] * 12))
+        cw, ch = self.project.canvas
+        canvas_aspect = cw / max(ch, 1)
+        w, h = max(size.width(), 1), max(size.height(), 1)
+        sx = sy = 1.0
+        if w / h > canvas_aspect:
+            sx = canvas_aspect / (w / h)
+        else:
+            sy = (w / h) / canvas_aspect
+        sx *= self._zoom
+        sy *= self._zoom
+        vcx, vcy = self._view_center
+        uv = [(0.5 + sx * (x - vcx), 0.5 + sy * (y - vcy)) for x, y in self.project.scene_rect.corners]
+        return struct.pack("<12f", *uv[0], *uv[1], *uv[2], *uv[3], 1.0, 0.0, 0.0, 0.0)
+
     def _warp_pass(self, cb, size, source_tex=None) -> None:
         """Final post-processing pass, writing to the real render target: applies
         `project.warp` if enabled, or otherwise just an identity full-frame blit of
@@ -802,8 +866,8 @@ class SceneView(QRhiWidget):
         ps, wp = self._warp_pipeline()
         batch = rhi.nextResourceUpdateBatch()
         batch.uploadStaticBuffer(vbuf, struct.pack(f"<{len(verts)}f", *verts))
-        batch.updateDynamicBuffer(wp, 0, 32, struct.pack("<4f", se[0], se[1], se[2], se[3])
-                                  + struct.pack("<4f", gamma, 0, 0, 0))
+        batch.updateDynamicBuffer(wp, 0, WARP_PARAMS_BYTES, struct.pack("<4f", se[0], se[1], se[2], se[3])
+                                  + struct.pack("<4f", gamma, 0, 0, 0) + self._clip_block(size))
         srb = rhi.newShaderResourceBindings()   # fresh every frame: never sample a freed texture
         srb.setBindings([
             QRhiShaderResourceBinding.sampledTexture(0, QRhiShaderResourceBinding.FragmentStage,
@@ -824,6 +888,8 @@ class SceneView(QRhiWidget):
         """Return a QRhiTexture for the media id, uploading the current frame; fallback = white."""
         rhi = self.rhi()
         frame = None
+        if media_id == BG_MEDIA_ID:
+            return self._background_texture(batch)
         if self._media is not None and media_id is not None:
             src = self._media.get(media_id)
             if src is not None:
@@ -842,6 +908,23 @@ class SceneView(QRhiWidget):
         upload = _texture_upload(tex, w, h, data)
         batch.uploadTexture(tex, upload)
         return tex
+
+    def _background_texture(self, batch):
+        got = getattr(self, "_bg_current", None)
+        if got is None:
+            return self._res["dummy_tex"]
+        key, (w, h, data) = got
+        entry = self._textures.get(BG_MEDIA_ID)
+        if entry is None or entry[1] != (w, h):
+            if entry is not None:
+                entry[0].destroy()
+            tex = self.rhi().newTexture(QRhiTexture.RGBA8, QSize(w, h), 1)
+            tex.create()
+            entry = self._textures[BG_MEDIA_ID] = (tex, (w, h), None)
+        if entry[2] != key:                      # only upload a new picture / camera frame
+            batch.uploadTexture(entry[0], _texture_upload(entry[0], w, h, data))
+            self._textures[BG_MEDIA_ID] = (entry[0], (w, h), key)
+        return entry[0]
 
     def _material_texture(self, name: str, batch):
         """Cached GPU texture for a bundled material: its albedo map multiplied
@@ -917,6 +1000,9 @@ def _material_state(shape) -> CategoryState:
                          params={"material.pbr": {k: AnimParam(value=v) for k, v in vals.items()}})
 
 
+WARP_PARAMS_BYTES = 80        # softEdge, gamma, quadA, quadB, clipOn (5 x vec4)
+
+
 def _solid_texture(rhi):
     """2x2 white texture used when a sampler effect has no assigned media."""
     tex = rhi.newTexture(QRhiTexture.RGBA8, QSize(2, 2), 1)
@@ -931,6 +1017,37 @@ def _texture_upload(tex, w, h, data):
 
 def _clamp01(v: float) -> float:
     return 0.0 if v < 0 else 1.0 if v > 1 else v
+
+
+BG_MEDIA_ID = "__editor_background__"
+BG_MESH = 12          # rows / cols of the background mesh (perspective through the rectangle)
+
+
+def _background_layer(project, iw: int, ih: int):
+    """(media state, grid Shape) drawing the background picture inside the scene
+    rectangle: placed like `bg_image.fit` in the rectangle's own space, the part
+    outside it cropped away, mapped onto the (deformed) rectangle quad."""
+    from vmapper.core.geometry import background_image_rect, quad_local_size, quad_mapper
+    from vmapper.core.model import Shape
+    bg = project.bg_image
+    rect = project.scene_rect.ensure(project.canvas)
+    lw, lh = quad_local_size(rect.corners, project.canvas)
+    x, y, w, h = background_image_rect((lw, lh), (iw, ih), bg.fit,
+                                       (bg.custom_x, bg.custom_y, bg.custom_w, bg.custom_h))
+    x0, y0, x1, y1 = max(x, 0.0), max(y, 0.0), min(x + w, lw), min(y + h, lh)
+    if x1 <= x0 or y1 <= y0 or w <= 0 or h <= 0:
+        return None, None
+    f = quad_mapper(rect.corners)
+    n = BG_MESH
+    pts = [f((x0 + (x1 - x0) * c / n) / lw, (y0 + (y1 - y0) * r / n) / lh)
+           for r in range(n + 1) for c in range(n + 1)]
+    shape = Shape("__background__", "background", pts, "grid", grid_rows=n, grid_cols=n)
+    crop = ((x0 - x) / w, (y0 - y) / h, (x1 - x0) / w, (y1 - y0) / h)
+    state = CategoryState(True, "media.texture", {"media.texture": {
+        "cropX": AnimParam(crop[0]), "cropY": AnimParam(crop[1]),
+        "cropW": AnimParam(crop[2]), "cropH": AnimParam(crop[3]),
+        "tint": AnimParam((1.0, 1.0, 1.0, _clamp01(bg.opacity)))}}, BG_MEDIA_ID)
+    return state, shape
 
 
 def _active_effects(obj):
@@ -961,7 +1078,7 @@ def _shape_vertices(shape, center, factor: float) -> list[float]:
         points = _scale_toward(shape.points, center, factor)
         handles = [[h[0] * factor, h[1] * factor, h[2] * factor, h[3] * factor] for h in shape.handles]
     if shape.kind == "grid":
-        return grid_vertices(points, shape.grid_rows, shape.grid_cols)
+        return grid_vertices(points, shape.grid_rows, shape.grid_cols, shape.tangent_mode, handles)
     return fan_vertices(points, center, shape.tangent_mode, handles)
 
 
@@ -974,12 +1091,36 @@ def _rotation_params(shape, clock: Clock) -> tuple[float, float, float, float]:
     state = shape.effects.get("rotation")
     if state is None or not state.enabled:
         return (0.0, 0.0, 0.0, 0.0)
-    params = state.params.get(state.effect, {})
+    effect_id = state.effect or "rotation.normal"
+    params = state.params.get(effect_id, {})
+    effect = _effects().get(effect_id)
+    defaults = {u.name: (u.default[0] if u.default else 0.0) for u in effect.uniforms} if effect else {}
 
     def val(name: str) -> float:
+        # params the Effects panel hasn't touched yet use the descriptor's defaults
         p = params.get(name)
-        return float(p.evaluate(clock)) if p is not None else 0.0
-    return (val("rotX"), val("rotY"), val("rotZ"), val("perspective"))
+        return float(p.evaluate(clock)) if p is not None else float(defaults.get(name, 0.0))
+    return rotation_angles(val, clock.beats)
+
+
+def rotation_angles(val, beats: float) -> tuple[float, float, float, float]:
+    """Rotation effect -> (X, Y, Z turns, perspective). Each axis with "Apply on" set spins
+    continuously at `frequency` turns per beat (clockwise, counter-clockwise, or swinging
+    back and forth +-90 degrees), starting at its static Angle + `phaseOffset`."""
+    import math
+    cycle = beats * val("frequency") + val("phaseOffset")
+    direction = int(round(val("direction")))
+    if direction == 2:
+        spin = 0.25 * math.sin(2.0 * math.pi * cycle)
+    else:
+        spin = cycle if direction == 0 else -cycle
+    out = []
+    for axis in ("X", "Y", "Z"):
+        a = val(f"rot{axis}")
+        if val(f"apply{axis}") >= 0.5:
+            a += spin
+        out.append(a)
+    return (out[0], out[1], out[2], val("perspective"))
 
 
 def _effect_values(effect, state, clock: Clock, group_opacity: float) -> dict:

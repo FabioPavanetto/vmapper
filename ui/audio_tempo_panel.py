@@ -39,7 +39,7 @@ class AudioTempoPanel(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
         head = QHBoxLayout()
-        head.addWidget(QLabel("Audio Analysis & Tempo"), 1)
+        head.addWidget(QLabel("Audio & Tempo"), 1)
         self.analysis_on = QCheckBox("On")
         self.analysis_on.setToolTip("Analyse the audio playing on the Timeline and Sequences")
         self.analysis_on.setChecked(controller.project.audio_analysis.enabled)
@@ -74,7 +74,9 @@ class AudioTempoPanel(QWidget):
             meters.addLayout(col)
         outer.addLayout(meters, 1)
 
-        tempo_row = QHBoxLayout()
+        from vmapper.ui.flow_layout import flow_host
+        # tempo controls wrap when the panel is narrow instead of setting its minimum width
+        tempo_host, tempo_row = flow_host(4)
         self.link_btn = QPushButton("Ableton Link")
         self.link_btn.setEnabled(False)
         self.link_btn.setToolTip("Not implemented: needs the Ableton Link SDK.")
@@ -82,9 +84,9 @@ class AudioTempoPanel(QWidget):
         self.tap_btn = QPushButton("TAP")
         self.tap_btn.clicked.connect(self._on_tap)
         tempo_row.addWidget(self.tap_btn)
-        outer.addLayout(tempo_row)
+        outer.addWidget(tempo_host)
 
-        bpm_row = QHBoxLayout()
+        bpm_host, bpm_row = flow_host(4)
         bpm_row.addWidget(QLabel("BPM"))
         self.bpm = QDoubleSpinBox()
         self.bpm.setRange(1, 999)
@@ -95,7 +97,7 @@ class AudioTempoPanel(QWidget):
         self.resync_btn.setToolTip("Reset tempo phase to the nearest bar.")
         self.resync_btn.clicked.connect(lambda: self.show_obj.tempo.reset_bar())
         bpm_row.addWidget(self.resync_btn)
-        outer.addLayout(bpm_row)
+        outer.addWidget(bpm_host)
 
     def _on_gain(self, v: int) -> None:
         self.gain = v / 100.0

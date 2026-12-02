@@ -104,7 +104,7 @@ class ShadersBrowserDialog(QDialog):
             return
 
         sub = "filters" if probe.sampler else "generative"
-        dest_dir = Path(sl.SHADER_DIR) / "user_effects" / sub
+        dest_dir = Path(sl.USER_EFFECTS_DIR) / sub
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / src.name
         try:

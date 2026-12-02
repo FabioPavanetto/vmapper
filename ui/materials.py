@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from vmapper.render.shader_loader import SHADER_DIR
+from vmapper.render.shader_loader import SHADER_DIR, app_data_dir
 
-MATERIALS_DIR = SHADER_DIR.parent / "materials"
+# from source: render/materials/; packaged app: ~/Library/Application Support/vmapper/materials/
+MATERIALS_DIR = (app_data_dir() or SHADER_DIR.parent) / "materials"
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 

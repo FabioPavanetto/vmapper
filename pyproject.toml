@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vmapper"
+version = "1.0.0"
+description = "Projection mapping and VJ software (Python / PySide6)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.8", "numpy>=1.26"]
+
+[project.optional-dependencies]
+# Detect objects / Merge / Split (top bar, right group)
+vision = ["opencv-python>=4.8"]
+midi = ["python-rtmidi>=1.5"]
+# Install syphon/ndi in an isolated venv: syphon-python pins pyobjc-core~=12.2.2, which
+# can conflict with other installed tools (e.g. bleak needs pyobjc-core<11.0).
+syphon = ["syphon-python>=0.2"]
+# cyndilib also needs the free NDI Runtime installed separately from https://ndi.video
+ndi = ["cyndilib>=0.1.3"]
+
+[project.scripts]
+vmapper = "vmapper.app:main"
+
+# This repository's root IS the `vmapper` package (app.py, core/, render/, ui/, io/).
+[tool.setuptools]
+package-dir = {"vmapper" = "."}
+packages = ["vmapper", "vmapper.core", "vmapper.io", "vmapper.render", "vmapper.ui"]
+
+[tool.setuptools.package-data]
+"vmapper.render" = ["shaders/*.glsl", "shaders/*.vert", "shaders/*.frag", "shaders/effects/*",
+                    "shaders/generative/*", "shaders/filters/*", "transition_thumbs/*",
+                    "materials/*/*"]

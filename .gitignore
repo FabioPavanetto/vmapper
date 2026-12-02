@@ -3,3 +3,7 @@ render/materials/
 render/shaders/user_effects/
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
+.venv/

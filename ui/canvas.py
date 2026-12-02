@@ -11,14 +11,21 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from vmapper.core.geometry import (Point, background_image_rect, centroid, edge_midpoint,
+from vmapper.core.geometry import (Point, centroid, corner_drag_scale, edge_midpoint,
+                                   opposite_bbox_corner, scale_about,
+                                   grid_curves, grid_is_curved, grid_outline,
                                    grid_point_count, nearest_point, point_in_polygon,
                                    tessellate_outline)
 from vmapper.render.scene_view import SceneView
 from vmapper.ui.controller import SceneController
 
 HANDLE_PX = 6.0
+SCENE_GREEN = "#39ff14"          # scene rectangle + its toolbar icons
+OUTSIDE_FILL = "#161616"         # area outside the scene rectangle (not visible on the surface)
+OUTSIDE_HATCH = "#2c2c2c"
+ZOOM_MIN, ZOOM_MAX = 0.1, 20.0
 HIT_PX = 10.0
+BG_TEXTURE_MAX = 2048            # background picture uploaded to the GPU at most this big
 
 
 TANGENT_KEYS = {Qt.Key.Key_C: "corner", Qt.Key.Key_S: "symmetric", Qt.Key.Key_A: "asymmetric"}
@@ -45,10 +52,21 @@ class Overlay(QWidget):
         self._weld_candidate: tuple[str, int] | None = None     # other shape's point a drag is about to weld to
         self._midpoints_shown: set[str] = set()   # shapes double-clicked into "insert point" mode
         self.zoom = 1.0                 # View > Zoom In/Out/Zoom to Fit
+        self.view_center: Point = (0.5, 0.5)   # canvas point shown at the middle of the widget
+        self.viewChangeRequested = None        # set by MappingCanvas: (zoom, center) -> None
+        self._scene_drag: tuple | None = None  # (corner index, corners at press, shapes inside at press)
+        self._obj_corner: tuple | None = None  # (sid, geometry at press, grabbed point, anchor, modified?)
+        self._panning: tuple | None = None     # (mouse pos at press, view centre at press)
         self.show_geometry = True       # View > Show Geometry
         self.show_all_centers = True    # View > Show All Centers
         self.magnet_enabled = True      # View > Enable Magnet Snap (point-weld snapping)
         self._ref_image_cache: tuple[str, object] | None = None   # (path, QImage)
+        from vmapper.ui.background_camera import BackgroundCamera
+        self.camera = BackgroundCamera(self)                       # Image Settings > Camera
+        self.camera.frameChanged.connect(self.update)
+        self._split_line: tuple[Point, Point] | None = None        # Split tool: cut being drawn
+        self.split_mode = False          # top bar Split: the next drag draws a cut line
+        self.on_split_done = None        # callable(new ids or None if cancelled)
         controller.shapesChanged.connect(self.update)
         controller.selectionChanged.connect(self.update)
         controller.toolChanged.connect(lambda _t: self._reset_pen())
@@ -66,7 +84,8 @@ class Overlay(QWidget):
             vh = w / aspect
         vw *= self.zoom
         vh *= self.zoom
-        return QRectF((w - vw) / 2, (h - vh) / 2, vw, vh)
+        cx, cy = self.view_center
+        return QRectF(w / 2 - cx * vw, h / 2 - cy * vh, vw, vh)
 
     def to_canvas(self, pos: QPointF) -> Point:
         r = self._rect()
@@ -84,8 +103,11 @@ class Overlay(QWidget):
         qp = QPainter(self)
         qp.setRenderHint(QPainter.RenderHint.Antialiasing)
         bg = self.ctl.project.bg_image
-        if bg.visible and bg.path:
+        self._sync_camera()
+        if bg.visible and bg.has_content:
             self._paint_background_image(qp, bg)
+        self._paint_outside_mask(qp)
+        self._paint_scene_rect(qp)
         seq = self.ctl.sequence
         shapes = self.ctl.map.shapes
         selection = self.ctl.selection
@@ -101,6 +123,52 @@ class Overlay(QWidget):
         self._paint_welds(qp, shapes)
         self._paint_active_handles(qp, shapes, selection)
         self._paint_midpoints(qp, shapes, selection)
+        self._paint_split_line(qp)
+
+    def _paint_outside_mask(self, qp: QPainter) -> None:
+        """Everything outside the scene rectangle is covered in dark grey with diagonal
+        hatching: whatever part of an object sticks out is hidden the same way, making it
+        obvious it won't be seen on the real surface. Outlines are drawn on top, so
+        objects stay editable out there."""
+        rect = self.ctl.scene_rect
+        if not rect.visible:
+            return
+        from PySide6.QtGui import QBrush, QPainterPath, QPolygonF
+        outside = QPainterPath()
+        outside.setFillRule(Qt.FillRule.OddEvenFill)
+        outside.addRect(QRectF(self.rect()).adjusted(-2, -2, 2, 2))
+        outside.addPolygon(QPolygonF([self.to_widget(c) for c in rect.corners]))
+        outside.closeSubpath()
+        qp.save()
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.fillPath(outside, QColor(OUTSIDE_FILL))
+        qp.fillPath(outside, QBrush(QColor(OUTSIDE_HATCH), Qt.BrushStyle.BDiagPattern))
+        qp.restore()
+
+    def _paint_scene_rect(self, qp: QPainter) -> None:
+        """The real-world area (green): outline, size label and the 4 draggable corners."""
+        rect = self.ctl.scene_rect
+        if not rect.visible:
+            return
+        pts = [self.to_widget(c) for c in rect.corners]
+        pen = QPen(QColor(SCENE_GREEN), 1.5)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        qp.setPen(pen)
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        qp.drawPolygon(pts)
+        qp.setPen(QColor(SCENE_GREEN))
+        top_left = min(pts, key=lambda p: p.x() + p.y())
+        qp.drawText(top_left + QPointF(4, -6), f"{rect.width_cm:g} \u00d7 {rect.height_cm:g} cm")
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.setBrush(QColor(SCENE_GREEN))
+        for p in pts:
+            qp.drawRect(QRectF(p.x() - HANDLE_PX, p.y() - HANDLE_PX, 2 * HANDLE_PX, 2 * HANDLE_PX))
+
+    def _scene_corner_at(self, pos: Point) -> int | None:
+        rect = self.ctl.scene_rect
+        if not rect.visible:
+            return None
+        return nearest_point(pos, rect.corners, self._hit_tol() * 1.2)
 
     def _paint_welds(self, qp: QPainter, shapes: dict) -> None:
         """Cyan ring on every welded point (glued across two shapes), plus a bigger
@@ -121,22 +189,36 @@ class Overlay(QWidget):
                 qp.setPen(pen)
                 qp.drawEllipse(self.to_widget(shape.points[idx]), HANDLE_PX + 5, HANDLE_PX + 5)
 
-    def _paint_background_image(self, qp: QPainter, bg) -> None:
+    def background_frame(self):
+        """The current background picture (QImage) -- the image file or the latest
+        camera frame -- or None."""
         from PySide6.QtGui import QImage
+        bg = self.ctl.project.bg_image
+        if bg.source == "camera":
+            return self.camera.image
+        if not bg.path:
+            return None
         if self._ref_image_cache is None or self._ref_image_cache[0] != bg.path:
-            img = QImage(bg.path)
-            self._ref_image_cache = (bg.path, img)
+            self._ref_image_cache = (bg.path, QImage(bg.path))
         img = self._ref_image_cache[1]
-        if img.isNull():
-            return
-        cw, ch = self.ctl.project.canvas
-        custom = (bg.custom_x, bg.custom_y, bg.custom_w, bg.custom_h)
-        x, y, w, h = background_image_rect((cw, ch), (img.width(), img.height()), bg.fit, custom)
-        top_left = self.to_widget((x / cw, y / ch))
-        bottom_right = self.to_widget(((x + w) / cw, (y + h) / ch))
-        qp.setOpacity(bg.opacity)
-        qp.drawImage(QRectF(top_left, bottom_right), img)
-        qp.setOpacity(1.0)
+        return None if img.isNull() else img
+
+    def _sync_camera(self) -> None:
+        """Run the camera only while it is the visible background."""
+        bg = self.ctl.project.bg_image
+        if bg.visible and bg.source == "camera":
+            self.camera.start(bg.camera_id)
+        elif self.camera.running:
+            self.camera.stop()
+
+    def _paint_background_image(self, qp: QPainter, bg) -> None:
+        """The picture itself is drawn by the scene renderer UNDER the objects (see
+        MappingCanvas._background_for_gpu / SceneView.set_background); the overlay only
+        reports a camera problem."""
+        if self.background_frame() is None and bg.source == "camera" and self.camera.error:
+            qp.setPen(QColor("#ff8060"))
+            qp.drawText(self.to_widget(self.ctl.scene_rect.corners[0]) + QPointF(6, 18),
+                        f"Camera: {self.camera.error}")
 
     def _paint_active_handles(self, qp: QPainter, shapes: dict, selection: set[str]) -> None:
         if self.active_point is None:
@@ -191,7 +273,7 @@ class Overlay(QWidget):
                 # line between REAL adjacent points instead (also shows internal
                 # subdivisions bending when an internal point is dragged, unlike
                 # the old bilinear-from-4-corners guide lines).
-                self._paint_grid_wireframe(qp, pts, shape.grid_rows, shape.grid_cols)
+                self._paint_grid_wireframe(qp, pts, shape.grid_rows, shape.grid_cols, shape)
             else:
                 # Same bezier tessellation the renderer fills, so the outline
                 # hugs the curved shape instead of the straight control polygon.
@@ -208,13 +290,26 @@ class Overlay(QWidget):
             qp.setBrush(QColor("#ffffff") if selected else QColor("#888888"))
             qp.drawEllipse(c, HANDLE_PX - (2 if selected else 3), HANDLE_PX - (2 if selected else 3))
 
-    def _paint_grid_wireframe(self, qp: QPainter, pts: list[QPointF], rows: int, cols: int) -> None:
+    def _paint_grid_wireframe(self, qp: QPainter, pts: list[QPointF], rows: int, cols: int,
+                              shape=None) -> None:
         """Every row/column line segment between REAL adjacent grid points
         (`pts` already in row-major (rows+1)x(cols+1) widget-space order) -- the
         outer rim traces the shape's true (possibly warped) outline, and the
         internal lines bend wherever an internal point has been dragged,
-        instead of a fixed bilinear guide across just the 4 outer corners."""
+        instead of a fixed bilinear guide across just the 4 outer corners.
+        Points with symmetric / asymmetric tangents bend their lines (the same
+        beziers the renderer fills)."""
         stride = cols + 1
+        if shape is not None and grid_is_curved(shape.tangent_mode, shape.handles):
+            from PySide6.QtGui import QPainterPath
+            row_seg, col_seg = grid_curves(shape.points, rows, cols, shape.tangent_mode, shape.handles)
+            path = QPainterPath()
+            for seg in [s for row in row_seg for s in row] + [s for col in col_seg for s in col]:
+                p0, p1, p2, p3 = (self.to_widget(p) for p in seg)
+                path.moveTo(p0)
+                path.cubicTo(p1, p2, p3)
+            qp.drawPath(path)
+            return
         qp.save()
         for r in range(rows + 1):
             for c in range(cols):
@@ -243,7 +338,17 @@ class Overlay(QWidget):
     # ---- mouse ----------------------------------------------------------
     def mousePressEvent(self, e: QMouseEvent) -> None:
         self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if e.button() == Qt.MouseButton.MiddleButton:          # middle-drag pans the view
+            self._panning = (e.position(), self.view_center)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
         pos = self.to_canvas(e.position())
+        if self.split_mode:
+            if e.button() == Qt.MouseButton.LeftButton:
+                self._split_line = (pos, pos)
+            else:
+                self.cancel_split()
+            return
         tool = self.ctl.tool
         if tool in ("rectangle", "ellipse", "triangle", "grid"):
             self.ctl.add_primitive(tool, pos[0], pos[1])
@@ -278,6 +383,14 @@ class Overlay(QWidget):
             self._drag_last = pos
             return
         hit = self._hit_test(pos)
+        if hit is None or hit[1] < 0:
+            corner = self._scene_corner_at(pos)       # object vertices win over scene corners
+            if corner is not None:
+                rect = self.ctl.scene_rect
+                self.ctl.begin_coalesced()
+                inside = self.ctl.shapes_inside_scene()
+                self._scene_drag = (corner, list(rect.corners), self.ctl.snapshot_shapes(inside))
+                return
         if hit is None:
             if not (e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self.ctl.clear_selection()
@@ -292,9 +405,56 @@ class Overlay(QWidget):
         self.ctl.begin_coalesced()
         self._drag = (sid, index)
         self._drag_last = pos
+        if index >= 0:
+            shape = self.ctl.map.shapes[sid]
+            grabbed = shape.points[index]
+            self._obj_corner = (sid, self.ctl.snapshot_shapes([sid]), grabbed,
+                                opposite_bbox_corner(shape.points, grabbed), False)
+            self._grid_pin = None
+            corners = _grid_outer_corners(shape)
+            if corners is not None and index in corners:
+                # an outer corner of a grid: corner-pin the WHOLE grid (every point follows,
+                # internal warps kept) instead of bending just the one corner cell
+                self._grid_pin = (corners, [shape.points[i] for i in corners], corners.index(index))
+
+    @staticmethod
+    def _scale_mode(e) -> str | None:
+        """Shift: proportional resize; Cmd (Ctrl elsewhere): stretch along the drag."""
+        mods = e.modifiers()
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            return "proportional"
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            return "stretch"
+        return None
 
     def mouseMoveEvent(self, e: QMouseEvent) -> None:
+        if self._panning is not None:
+            start, (cx, cy) = self._panning
+            r = self._rect()
+            d = e.position() - start
+            self._request_view(self.zoom, (cx - d.x() / r.width(), cy - d.y() / r.height()))
+            return
         pos = self.to_canvas(e.position())
+        if self._split_line is not None:
+            self._split_line = (self._split_line[0], pos)
+            self.update()
+            return
+        if self._scene_drag is not None:
+            corner, orig, originals = self._scene_drag
+            mode = self._scale_mode(e)
+            if mode is not None:
+                anchor = orig[(corner + 2) % 4]
+                sx, sy = corner_drag_scale(orig[corner], anchor, pos, mode == "proportional")
+                new = scale_about(orig, anchor, sx, sy)
+            else:
+                new = list(orig)
+                new[corner] = pos
+            self.ctl.set_scene_corners(new, orig, originals)
+            return
+        if self._drag is None and self._handle_drag is None:
+            over_corner = self._scene_corner_at(pos) is not None and (
+                self._hit_test(pos) is None or self._hit_test(pos)[1] < 0)
+            self.setCursor(Qt.CursorShape.SizeAllCursor if over_corner else Qt.CursorShape.ArrowCursor)
         if self._handle_drag is not None:
             sid, index, which = self._handle_drag
             shape = self.ctl.map.shapes[sid]
@@ -304,6 +464,29 @@ class Overlay(QWidget):
         if self._drag is None:
             return
         sid, index = self._drag
+        mode = self._scale_mode(e)
+        if index >= 0 and self._obj_corner is not None and self._obj_corner[0] == sid and mode is not None:
+            # corner + Shift / Cmd: resize the whole object from the opposite bbox corner
+            _sid, orig, grabbed, anchor, _m = self._obj_corner
+            sx, sy = corner_drag_scale(grabbed, anchor, pos, mode == "proportional")
+            self.ctl.transform_shapes(orig, lambda p: scale_about([p], anchor, sx, sy)[0])
+            self._obj_corner = (_sid, orig, grabbed, anchor, True)
+            return
+        if index >= 0 and mode is None and getattr(self, "_grid_pin", None) is not None \
+                and self._obj_corner is not None and self._obj_corner[0] == sid:
+            from vmapper.core.geometry import apply_homography, homography
+            _corners, quad, which = self._grid_pin
+            new_quad = list(quad)
+            new_quad[which] = pos
+            h = homography(quad, new_quad)
+            self.ctl.transform_shapes(self._obj_corner[1], lambda p: apply_homography(h, p))
+            self._obj_corner = self._obj_corner[:4] + (True,)
+            return
+        if index >= 0 and self._obj_corner is not None and self._obj_corner[4]:
+            # modifier released mid-drag: back to the original shape, then plain point drag
+            _sid, orig, grabbed, anchor, _m = self._obj_corner
+            self.ctl.transform_shapes(orig, lambda p: p)
+            self._obj_corner = (_sid, orig, grabbed, anchor, False)
         if index >= 0:
             self.ctl.move_point(sid, index, pos)
             if self.magnet_enabled:
@@ -314,6 +497,19 @@ class Overlay(QWidget):
             self._drag_last = pos
 
     def mouseReleaseEvent(self, _e: QMouseEvent) -> None:
+        if self._split_line is not None:
+            self._finish_split()
+            return
+        if self._panning is not None:
+            self._panning = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        if self._scene_drag is not None:
+            self._scene_drag = None
+            self.ctl.end_coalesced()
+            return
+        self._obj_corner = None
+        self._grid_pin = None
         if self._drag is not None:
             sid, index = self._drag
             if index >= 0 and self.magnet_enabled:
@@ -346,7 +542,85 @@ class Overlay(QWidget):
                     best, best_d = (other_id, i), d
         return best
 
+    # ---- view navigation ---------------------------------------------------------
+    def _request_view(self, zoom: float, center: Point) -> None:
+        if self.viewChangeRequested is not None:
+            self.viewChangeRequested(zoom, center)
+        else:
+            self.zoom, self.view_center = zoom, center
+            self.update()
+
+    def zoom_at(self, factor: float, widget_pos: QPointF) -> None:
+        """Zoom keeping the canvas point under `widget_pos` where it is."""
+        q = self.to_canvas(widget_pos)
+        zoom = min(max(self.zoom * factor, ZOOM_MIN), ZOOM_MAX)
+        r = self._rect()
+        base_w, base_h = r.width() / self.zoom, r.height() / self.zoom
+        center = (q[0] - (widget_pos.x() - self.width() / 2) / (base_w * zoom),
+                  q[1] - (widget_pos.y() - self.height() / 2) / (base_h * zoom))
+        self._request_view(zoom, center)
+
+    def wheelEvent(self, e) -> None:
+        """Cmd/Ctrl + wheel zooms at the cursor; a plain wheel / two-finger swipe pans."""
+        d = e.pixelDelta() if not e.pixelDelta().isNull() else e.angleDelta() / 4
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            steps = (e.angleDelta().y() or e.pixelDelta().y()) / 120.0
+            self.zoom_at(1.15 ** steps, e.position())
+        else:
+            r = self._rect()
+            cx, cy = self.view_center
+            self._request_view(self.zoom, (cx - d.x() / r.width(), cy - d.y() / r.height()))
+        e.accept()
+
+    def event(self, e) -> bool:
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.Type.NativeGesture and e.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+            self.zoom_at(1.0 + e.value(), e.position())     # trackpad pinch
+            return True
+        return super().event(e)
+
+    # ---- Split tool ----------------------------------------------------------
+    def start_split(self) -> None:
+        self.split_mode = True
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocus()
+
+    def cancel_split(self) -> None:
+        was = self.split_mode
+        self.split_mode = False
+        self._split_line = None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+        if was and self.on_split_done is not None:
+            self.on_split_done(None)
+
+    def _finish_split(self) -> None:
+        a, b = self._split_line
+        self._split_line = None
+        self.split_mode = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        # the selected objects, or else every unlocked object of the sequence the line crosses
+        ids = [sid for sid in self.ctl.selection if sid in self.ctl.map.shapes]
+        if not ids:
+            ids = [sid for g in self.ctl.sequence.groups if not g.locked for sid in g.shape_ids]
+        new = self.ctl.split_shapes_along(ids, a, b) if _dist(a, b) > self._hit_tol() else []
+        self.update()
+        if self.on_split_done is not None:
+            self.on_split_done(new)
+
+    def _paint_split_line(self, qp: QPainter) -> None:
+        if self._split_line is None:
+            return
+        pen = QPen(QColor("#39c0ff"), 1.5)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        qp.setPen(pen)
+        a, b = (self.to_widget(p) for p in self._split_line)
+        qp.drawLine(a, b)
+
     def keyPressEvent(self, e: QKeyEvent) -> None:
+        if self.split_mode and e.key() == Qt.Key.Key_Escape:
+            self.cancel_split()
+            return
         mode = TANGENT_KEYS.get(Qt.Key(e.key()))
         if mode is not None and self.active_point is not None:
             sid, index = self.active_point
@@ -419,7 +693,13 @@ class Overlay(QWidget):
             shape = shapes.get(sid)
             if shape is None or shape.locked:
                 continue
-            if point_in_polygon(pos, shape.points):
+            if shape.kind == "grid":
+                # a grid's points are row-major, not an outline: test against its rim
+                poly = grid_outline(shape.points, shape.grid_rows, shape.grid_cols,
+                                    shape.tangent_mode, shape.handles)
+            else:
+                poly = tessellate_outline(shape.points, shape.tangent_mode, shape.handles)
+            if point_in_polygon(pos, poly):
                 return (sid, -1)
         return None
 
@@ -431,16 +711,45 @@ class MappingCanvas(QWidget):
         self.scene = SceneView(controller.project, controller.sequence_id, animate=True,
                                media=controller.media, parent=self)
         self.overlay = Overlay(controller, self)
+        self.overlay.viewChangeRequested = self.set_view
+        self._bg_cache: tuple | None = None          # (QImage cacheKey, (key, (w, h, rgba)))
+        self.scene.set_background(self._background_for_gpu)
         controller.sequenceChanged.connect(self.scene.set_sequence)
         controller.projectChanged.connect(lambda: (setattr(self.scene, "project", controller.project),
                                                    self.scene.set_media(controller.media)))
 
+    def _background_for_gpu(self):
+        """The background picture for the scene renderer (drawn under every object),
+        as RGBA bytes -- converted only when the image / camera frame changes."""
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtGui import QImage
+        img = self.overlay.background_frame()
+        if img is None:
+            return None
+        ck = img.cacheKey()
+        if self._bg_cache is None or self._bg_cache[0] != ck:
+            if max(img.width(), img.height()) > BG_TEXTURE_MAX:
+                img = img.scaled(BG_TEXTURE_MAX, BG_TEXTURE_MAX, _Qt.AspectRatioMode.KeepAspectRatio,
+                                 _Qt.TransformationMode.SmoothTransformation)
+            rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+            w, h = rgba.width(), rgba.height()
+            data = bytes(rgba.constBits())[: rgba.bytesPerLine() * h]
+            if rgba.bytesPerLine() != w * 4:                     # drop row padding
+                data = b"".join(data[r * rgba.bytesPerLine(): r * rgba.bytesPerLine() + w * 4] for r in range(h))
+            self._bg_cache = (ck, (ck, (w, h, data)))
+        return self._bg_cache[1]
+
     # ---- View menu: zoom ------------------------------------------------
-    def set_zoom(self, zoom: float) -> None:
-        zoom = max(0.1, min(8.0, zoom))
-        self.scene.set_zoom(zoom)
+    def set_view(self, zoom: float, center: Point) -> None:
+        zoom = max(ZOOM_MIN, min(ZOOM_MAX, zoom))
+        center = (float(center[0]), float(center[1]))
+        self.scene.set_view(zoom, center)
         self.overlay.zoom = zoom
+        self.overlay.view_center = center
         self.overlay.update()
+
+    def set_zoom(self, zoom: float) -> None:
+        self.set_view(zoom, self.overlay.view_center)
 
     def zoom_in(self) -> None:
         self.set_zoom(self.overlay.zoom * 1.25)
@@ -449,11 +758,35 @@ class MappingCanvas(QWidget):
         self.set_zoom(self.overlay.zoom * 0.8)
 
     def zoom_to_fit(self) -> None:
-        self.set_zoom(1.0)
+        """Whole canvas in view."""
+        self.set_view(1.0, (0.5, 0.5))
+
+    # ---- scene rectangle navigation -------------------------------------------------
+    def fit_scene(self, margin: float = 0.9) -> None:
+        """Zoom so the scene rectangle fills the view (with a margin), centred."""
+        from vmapper.core.geometry import bbox
+        x0, y0, x1, y1 = bbox(self.ctl.scene_rect.corners)
+        w, h = max(x1 - x0, 1e-6), max(y1 - y0, 1e-6)
+        self.set_view(margin * min(1.0 / w, 1.0 / h), ((x0 + x1) / 2, (y0 + y1) / 2))
+
+    def center_scene(self) -> None:
+        """Pan (same zoom) so the scene rectangle is in the middle of the view."""
+        from vmapper.core.geometry import bbox
+        x0, y0, x1, y1 = bbox(self.ctl.scene_rect.corners)
+        self.set_view(self.overlay.zoom, ((x0 + x1) / 2, (y0 + y1) / 2))
 
     def resizeEvent(self, _e) -> None:
         self.scene.setGeometry(self.rect())
         self.overlay.setGeometry(self.rect())
+
+
+def _grid_outer_corners(shape) -> list[int] | None:
+    """Indices of a grid shape's 4 outer corners in TL, TR, BR, BL order (row-major points)."""
+    if shape.kind != "grid" or len(shape.points) != grid_point_count(shape.grid_rows, shape.grid_cols):
+        return None
+    stride = shape.grid_cols + 1
+    last_row = shape.grid_rows * stride
+    return [0, shape.grid_cols, last_row + shape.grid_cols, last_row]
 
 
 def _dist(a: Point, b: Point) -> float:

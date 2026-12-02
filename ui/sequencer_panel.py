@@ -177,7 +177,8 @@ class SequencerPanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
 
-        top = QHBoxLayout()
+        from vmapper.ui.flow_layout import flow_host
+        top_host, top = flow_host(6)          # wraps when narrow instead of widening the window
         top.addWidget(QLabel("Sequences"))
         self.tab_prev = QToolButton()
         self.tab_prev.setText("\u2039")
@@ -227,7 +228,7 @@ class SequencerPanel(QWidget):
         self.ap_settings.setToolTip("Autopilot settings")
         self.ap_settings.clicked.connect(self.open_autopilot_settings)
         top.addWidget(self.ap_settings)
-        lay.addLayout(top)
+        lay.addWidget(top_host)
 
         self.warning = QLabel()
         self.warning.setStyleSheet("background: #3a2a0a; color: #ffcf70; padding: 3px 6px; border-radius: 3px;")

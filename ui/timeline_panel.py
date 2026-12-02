@@ -9,7 +9,7 @@ from PySide6.QtCore import QLineF, QRectF, Qt, Signal
 from PySide6.QtGui import (QColor, QDragEnterEvent, QDropEvent, QKeyEvent, QKeySequence, QMouseEvent,
                            QPainter, QPen, QWheelEvent)
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QSlider, QMenu, QMessageBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QScrollBar, QVBoxLayout, QWidget)
+                               QPushButton, QScrollBar, QSizePolicy, QVBoxLayout, QWidget)
 
 from vmapper.core.model import JUMP_TO_START, Cue, new_id
 from vmapper.core.playback import Show
@@ -62,7 +62,7 @@ class CueRuler(QWidget):
         super().__init__(parent)
         self.ctl = controller
         self.show_obj = show
-        self.setMinimumHeight(120)
+        self.setMinimumHeight(90)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -273,16 +273,18 @@ class CueRuler(QWidget):
         if self._moving is not None:
             # drag the whole cue (block or marker) along the timeline, keeping its duration
             cue, t_press, ts0 = self._moving
-            span = cue.duration if cue.duration > 0 else 0.0
             new_ts = ts0 + self._x_to_t(e.position().x()) - t_press
-            cue.timestamp = min(max(0.0, new_ts), max(0.0, self._duration() - span))
+            lo, hi = self._move_bounds(cue, ts0)
+            cue.timestamp = min(max(lo, new_ts), hi)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             self.cueEdited.emit(cue.id)
             self.update()
             return
         if self._resizing is not None:
             t = self._x_to_t(e.position().x())
-            self._resizing.duration = max(MIN_CUE_DURATION, t - self._resizing.timestamp)
+            cue = self._resizing
+            limit = self._next_block_start(cue, cue.timestamp) - cue.timestamp   # never over the next block
+            cue.duration = min(max(MIN_CUE_DURATION, t - cue.timestamp), max(limit, MIN_CUE_DURATION))
             self.update()
             return
         if self._resize_handle_at(e.position().x()) is not None:
@@ -321,7 +323,8 @@ class CueRuler(QWidget):
             sign = -1.0 if e.key() == Qt.Key.Key_Left else 1.0
             cue = next((c for c in self.ctl.project.cues if c.id == self.selected_cue_id), None)
             if cue is not None:
-                cue.timestamp = min(max(0.0, cue.timestamp + sign * NUDGE), self._duration())
+                lo, hi = self._move_bounds(cue, cue.timestamp)
+                cue.timestamp = min(max(lo, cue.timestamp + sign * NUDGE), hi)
                 self.cueEdited.emit(cue.id)
                 self.update()
             else:
@@ -348,7 +351,51 @@ class CueRuler(QWidget):
     def _selected(self) -> Cue | None:
         return next((c for c in self.ctl.project.cues if c.id == self.selected_cue_id), None)
 
-    def add_cue(self, t: float, action: str = "None", **kw) -> Cue:
+    # ---- scene blocks never overlap ---------------------------------------------------
+    def _blocks(self, exclude: Cue | None = None) -> list[Cue]:
+        return sorted((c for c in self.ctl.project.cues if c.duration > 0 and c is not exclude),
+                      key=lambda c: c.timestamp)
+
+    def _next_block_start(self, cue: Cue, ts: float) -> float:
+        return min((b.timestamp for b in self._blocks(cue) if b.timestamp >= ts), default=self._duration())
+
+    def _move_bounds(self, cue: Cue, ts0: float) -> tuple[float, float]:
+        """Where `cue` may go while dragged from `ts0`: a scene block stops against the end
+        of the block before it and the start of the block after it (no overlapping, no
+        jumping over); a marker can go anywhere on the timeline."""
+        if cue.duration <= 0:
+            return 0.0, self._duration()
+        others = self._blocks(cue)
+        lo = max((b.timestamp + b.duration for b in others if b.timestamp < ts0), default=0.0)
+        hi = min((b.timestamp for b in others if b.timestamp >= ts0), default=self._duration()) - cue.duration
+        lo = min(lo, ts0)
+        return lo, max(hi, lo)
+
+    def free_slot(self, t: float, duration: float) -> tuple[float, float] | None:
+        """(start, duration) for a new scene block wanted at `t`: inside an existing block it
+        starts at that block's end; it is shortened to fit before the next block. None if
+        there is no room at all from there on."""
+        t = min(max(0.0, t), self._duration())
+        blocks = self._blocks()
+        for b in blocks:
+            if b.timestamp <= t < b.timestamp + b.duration:
+                t = b.timestamp + b.duration
+        while True:
+            nxt = min((b.timestamp for b in blocks if b.timestamp >= t), default=self._duration())
+            room = nxt - t
+            if room >= MIN_CUE_DURATION:
+                return t, min(duration, room)
+            after = [b for b in blocks if b.timestamp >= t]
+            if not after:
+                return None
+            t = after[0].timestamp + after[0].duration       # try the gap after that block
+
+    def add_cue(self, t: float, action: str = "None", **kw) -> Cue | None:
+        if kw.get("duration", 0.0) > 0:
+            slot = self.free_slot(t, kw["duration"])
+            if slot is None:
+                return None
+            t, kw["duration"] = slot
         cue = Cue(new_id("cue"), min(max(0.0, t), self._duration()), action, **kw)
         self.ctl.project.cues.append(cue)
         self.select_cue(cue.id)
@@ -370,8 +417,13 @@ class CueRuler(QWidget):
     def paste_at(self, t: float) -> Cue | None:
         if _cue_clipboard is None:
             return None
-        cue = dataclasses.replace(_cue_clipboard, id=new_id("cue"),
-                                  timestamp=min(max(0.0, t), self._duration()))
+        t, dur = min(max(0.0, t), self._duration()), _cue_clipboard.duration
+        if dur > 0:
+            slot = self.free_slot(t, dur)
+            if slot is None:
+                return None
+            t, dur = slot
+        cue = dataclasses.replace(_cue_clipboard, id=new_id("cue"), timestamp=t, duration=dur)
         self.ctl.project.cues.append(cue)
         self.select_cue(cue.id)
         return cue
@@ -441,11 +493,10 @@ class CueRuler(QWidget):
         sid = bytes(e.mimeData().data(SEQUENCE_MIME)).decode("utf-8")
         if sid not in self.ctl.project.sequences:
             return
-        t = self._x_to_t(e.position().x())
-        cue = Cue(new_id("cue"), t, "PlaySequence", sequence_id=sid,
-                 name=self.ctl.project.sequences[sid].name, duration=DEFAULT_CUE_DURATION)
-        self.ctl.project.cues.append(cue)
-        self.select_cue(cue.id)
+        cue = self.add_cue(self._x_to_t(e.position().x()), "PlaySequence", sequence_id=sid,
+                           name=self.ctl.project.sequences[sid].name, duration=DEFAULT_CUE_DURATION)
+        if cue is None:
+            return                                   # no free room left on the timeline there
         self.cueDropped.emit(cue.id)
         e.acceptProposedAction()
 
@@ -460,7 +511,10 @@ class TimelinePanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
 
-        bar = QHBoxLayout()
+        from vmapper.ui.flow_layout import flow_host
+        # transport / tools wrap onto a second line when the panel is narrow, instead of
+        # forcing the panel -- and the whole window -- wider
+        bar_host, bar = flow_host(6)
         bar.addWidget(QLabel("Timeline"))
         self.play_btn = QPushButton("\u25b6")
         self.play_btn.clicked.connect(self._play)
@@ -480,6 +534,8 @@ class TimelinePanel(QWidget):
 
         bar.addWidget(QLabel("Add cue:"))
         self.cue_action = QComboBox()
+        self.cue_action.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cue_action.setMinimumContentsLength(8)
         self.cue_action.addItems(["PlaySequence", "Pause", "Stop", "JumpToCue", "None"])
         bar.addWidget(self.cue_action)
         add = QPushButton("+ at playhead")
@@ -510,14 +566,16 @@ class TimelinePanel(QWidget):
         self.height_btn.clicked.connect(self.heightToggleRequested.emit)
         bar.addWidget(self.height_btn)
         self._build_settings_dialog()
-        lay.addLayout(bar)
+        lay.addWidget(bar_host)
 
-        abar = QHBoxLayout()
+        abar_host, abar = flow_host(6)
         abar.addWidget(QLabel("Audio"))
         self.add_audio_btn = QPushButton("Add audio\u2026")
         self.add_audio_btn.clicked.connect(self._add_audio)
         abar.addWidget(self.add_audio_btn)
         self.audio_name = QLabel("")
+        # a long file name is clipped instead of widening the panel (full path in the tooltip)
+        self.audio_name.setMaximumWidth(240)
         abar.addWidget(self.audio_name)
         abar.addSpacing(12)
         abar.addWidget(QLabel("Start at"))
@@ -530,7 +588,7 @@ class TimelinePanel(QWidget):
         self.remove_audio_btn.clicked.connect(self._remove_audio)
         abar.addWidget(self.remove_audio_btn)
         abar.addStretch(1)
-        lay.addLayout(abar)
+        lay.addWidget(abar_host)
 
         self.ruler = CueRuler(controller, show)
         self.ruler.seek.connect(self._seek)
@@ -581,8 +639,10 @@ class TimelinePanel(QWidget):
     def _refresh_audio_bar(self) -> None:
         clip = self.ctl.timeline_audio.clip
         path = self.ctl.project.timeline_audio
-        self.audio_name.setText(f"{Path(path).name}  ({format_time(clip.duration)})" if clip is not None
-                                else "(no audio)")
+        text = f"{Path(path).name}  ({format_time(clip.duration)})" if clip is not None else "(no audio)"
+        self.audio_name.setText(self.audio_name.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideMiddle, self.audio_name.maximumWidth()))
+        self.audio_name.setToolTip(path or "")
         self.audio_offset.setText(format_time(self.ctl.project.timeline_audio_offset))
         self.audio_offset.setEnabled(clip is not None)
         self.remove_audio_btn.setEnabled(clip is not None)
@@ -701,8 +761,7 @@ class TimelinePanel(QWidget):
         action = self.cue_action.currentText()
         sid = self.ctl.sequence_id if action == "PlaySequence" else None
         duration = DEFAULT_CUE_DURATION if action == "PlaySequence" else 0.0
-        self.ctl.project.cues.append(Cue(new_id("cue"), self.show_obj.playhead, action, sequence_id=sid,
-                                        duration=duration))
+        self.ruler.add_cue(self.show_obj.playhead, action, sequence_id=sid, duration=duration)
         self.ruler.update()
 
     def _paint_play_button(self) -> None:

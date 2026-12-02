@@ -11,13 +11,15 @@ looks live, not just a static snapshot.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
-from vmapper.core.media import CameraSource, ImageSource, NDISource, SyphonSource, VideoSource
-from vmapper.core.model import new_id
+from vmapper.core.media import CameraSource, NDISource, SyphonSource
+
+LIB_THUMB = QSize(72, 40)
+ROLE = Qt.ItemDataRole.UserRole
 
 SYPHON_SETUP_HINT = ("Not installed. In an isolated venv (its PyObjC pin can conflict with other "
                      "tools): python3 -m venv .venv && .venv/bin/pip install 'vmapper[syphon]'")
@@ -37,7 +39,7 @@ class MediaPicker(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
 
-        self.current_label = QLabel(state.media_id or "(no media)")
+        self.current_label = QLabel(self._current_name())
         root.addWidget(self.current_label)
 
         self.preview = QLabel("No preview")
@@ -46,6 +48,23 @@ class MediaPicker(QWidget):
         self.preview.setStyleSheet("background: #0e0e0e; border: 1px solid #333; color: #5a5a5a;")
         root.addWidget(self.preview)
 
+        root.addWidget(QLabel("Library \u2014 click to use, right-click to remove"))
+        self.library = QListWidget()
+        self.library.setViewMode(QListWidget.ViewMode.IconMode)
+        self.library.setIconSize(LIB_THUMB)
+        self.library.setGridSize(QSize(LIB_THUMB.width() + 12, LIB_THUMB.height() + 30))
+        self.library.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.library.setMovement(QListWidget.Movement.Static)
+        self.library.setWordWrap(True)
+        self.library.setMinimumHeight(LIB_THUMB.height() + 40)
+        self.library.setMaximumHeight(3 * (LIB_THUMB.height() + 30) + 8)
+        self.library.itemClicked.connect(lambda it: self.use_item(it.data(ROLE)))
+        self.library.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.library.customContextMenuRequested.connect(self._library_menu)
+        root.addWidget(self.library)
+        self.ctl.mediaLibraryChanged.connect(self.refresh_library)
+
+        root.addWidget(QLabel("Add new"))
         self.type_combo = QComboBox()
         self.type_combo.addItems(TYPES)
         self.type_combo.currentTextChanged.connect(self._rebuild_type_controls)
@@ -57,6 +76,7 @@ class MediaPicker(QWidget):
         root.addWidget(self.type_host)
 
         self._rebuild_type_controls(self.type_combo.currentText())
+        self.refresh_library()
 
         self._timer = QTimer(self)
         self._timer.setInterval(200)
@@ -64,20 +84,47 @@ class MediaPicker(QWidget):
         self._timer.start()
         self._refresh_preview()
 
-    # ---- adopt a newly picked source --------------------------------------
-    def _adopt(self, src, display_name: str) -> None:
-        mid = new_id("media")
-        self.ctl.media.add(mid, src)
-        self.state.media_id = mid
-        # picking content implies "show it": also enabling here matters, not
-        # just cosmetically -- `SceneController._gc_media()` runs on this same
-        # `shapesChanged` emit and drops any media_id not referenced by an
-        # *enabled* category, so a source picked before the separate "Media"
-        # checkbox is ticked would otherwise be stopped and removed right away.
-        self.state.enabled = True
-        self.current_label.setText(display_name)
-        self.ctl.shapesChanged.emit()
+    # ---- library ----------------------------------------------------------------
+    def _current_name(self) -> str:
+        item = self.ctl.project.media.get(self.state.media_id) if self.state.media_id else None
+        return item.name if item is not None else "(no media)"
+
+    def refresh_library(self) -> None:
+        self.library.clear()
+        for mid, item in self.ctl.project.media.items():
+            it = QListWidgetItem(_thumbnail(item), item.name)
+            it.setData(ROLE, mid)
+            it.setToolTip(f"{item.kind}: {item.path}")
+            self.library.addItem(it)
+            if mid == self.state.media_id:
+                it.setSelected(True)
+        self.current_label.setText(self._current_name())
+
+    def use_item(self, mid: str) -> None:
+        """Assign a library item to this shape's Media."""
+        if mid not in self.ctl.project.media:
+            return
+        self.ctl.assign_media(self.state, mid)
+        self.current_label.setText(self._current_name())
         self._refresh_preview()
+
+    def _library_menu(self, pos) -> None:
+        it = self.library.itemAt(pos)
+        if it is None:
+            return
+        mid = it.data(ROLE)
+        menu = QMenu(self)
+        menu.addAction("Use", lambda: self.use_item(mid))
+        rm = menu.addAction("Remove from library", lambda: self.ctl.remove_media_item(mid))
+        rm.setEnabled(not self.ctl.media_in_use(mid))
+        menu.exec(self.library.mapToGlobal(pos))
+
+    # ---- adopt a newly picked source --------------------------------------
+    def _adopt(self, kind: str, path: str, display_name: str) -> None:
+        """Add (or reuse) a library item and show it on this shape."""
+        self.ctl.begin_change()
+        mid = self.ctl.add_media_item(kind, path, display_name)
+        self.use_item(mid)
 
     # ---- type-specific controls --------------------------------------------
     def _clear_type_layout(self) -> None:
@@ -123,8 +170,7 @@ class MediaPicker(QWidget):
               else "Video (*.mp4 *.mov *.m4v *.avi *.mkv *.webm)")
         name, _ = QFileDialog.getOpenFileName(self, f"Load {kind}", "", flt)
         if name:
-            self._adopt(ImageSource(name) if kind == "image" else VideoSource(name),
-                       name.rsplit("/", 1)[-1])
+            self._adopt(kind, name, name.rsplit("/", 1)[-1])
 
     def _build_camera_controls(self) -> None:
         devices = CameraSource.available_devices()
@@ -141,8 +187,7 @@ class MediaPicker(QWidget):
         lay.addWidget(combo, 1)
         use = QPushButton("Use")
         use.setEnabled(bool(devices))
-        use.clicked.connect(lambda: self._adopt(CameraSource(combo.currentData() or ""),
-                                                combo.currentText()))
+        use.clicked.connect(lambda: self._adopt("camera", combo.currentData() or "", combo.currentText()))
         lay.addWidget(use)
         self.type_layout.addWidget(row)
 
@@ -161,7 +206,7 @@ class MediaPicker(QWidget):
 
         def go() -> None:
             try:
-                self._adopt(SyphonSource(field.text()), field.text() or "Syphon")
+                self._adopt("syphon", field.text(), field.text() or "Syphon")
             except RuntimeError as exc:
                 QMessageBox.warning(self, "Syphon", str(exc))
         use.clicked.connect(go)
@@ -189,7 +234,7 @@ class MediaPicker(QWidget):
             if not field.text():
                 return
             try:
-                self._adopt(NDISource(field.text()), field.text())
+                self._adopt("ndi", field.text(), field.text())
             except RuntimeError as exc:
                 QMessageBox.warning(self, "NDI", str(exc))
         use.clicked.connect(go)
@@ -202,7 +247,7 @@ class MediaPicker(QWidget):
 
     # ---- preview -----------------------------------------------------------
     def _refresh_preview(self) -> None:
-        src = self.ctl.media.get(self.state.media_id) if self.state.media_id else None
+        src = self.ctl.media_source(self.state.media_id)
         frame = src.frame() if src is not None else None
         if frame is None:
             self.preview.setPixmap(QPixmap())
@@ -215,3 +260,23 @@ class MediaPicker(QWidget):
             Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self.preview.setText("")
         self.preview.setPixmap(pix)
+
+
+def _thumbnail(item) -> QIcon:
+    """Library tile: the image itself for pictures, a labelled placeholder otherwise."""
+    pix = QPixmap(LIB_THUMB)
+    pix.fill(QColor("#101010"))
+    if item.kind == "image":
+        img = QPixmap(item.path)
+        if not img.isNull():
+            img = img.scaled(LIB_THUMB, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            qp = QPainter(pix)
+            qp.drawPixmap((LIB_THUMB.width() - img.width()) // 2, (LIB_THUMB.height() - img.height()) // 2, img)
+            qp.end()
+            return QIcon(pix)
+    qp = QPainter(pix)
+    qp.setPen(QColor("#9a9a9a"))
+    qp.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter,
+                {"video": "\u25b6 video", "camera": "camera", "syphon": "syphon", "ndi": "ndi"}.get(item.kind, "?"))
+    qp.end()
+    return QIcon(pix)

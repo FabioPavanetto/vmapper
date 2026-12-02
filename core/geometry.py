@@ -45,6 +45,13 @@ def centroid(points: Sequence[Point]) -> Point:
     return (cx / (6 * a), cy / (6 * a))
 
 
+def polygon_area(points: Sequence[Point]) -> float:
+    """Signed area (shoelace)."""
+    n = len(points)
+    return 0.5 * sum(points[i][0] * points[(i + 1) % n][1] - points[(i + 1) % n][0] * points[i][1]
+                     for i in range(n))
+
+
 def bbox(points: Iterable[Point]) -> tuple[float, float, float, float]:
     xs, ys = zip(*points)
     return min(xs), min(ys), max(xs), max(ys)
@@ -190,7 +197,129 @@ def resample_grid_points(points: Sequence[Point], old_rows: int, old_cols: int,
     return out
 
 
-def grid_vertices(points: Sequence[Point], rows: int, cols: int) -> list[float]:
+_GRID_DIRS = {"r": (0, 1), "l": (0, -1), "d": (1, 0), "u": (-1, 0)}   # (dr, dc)
+
+
+def grid_handle_roles(rows: int, cols: int, index: int) -> tuple[str, str]:
+    """(out direction, in direction) of a grid point's two tangent handles.
+
+    Outline points behave like a polygon's points with the outline walked clockwise
+    (top row left->right, right column down, bottom row right->left, left column up):
+    "out" bends the outline edge towards the next outline point, "in" the one from the
+    previous point -- so a non-corner outer corner gets a smooth (rounded) tangent like
+    any polygon corner. Interior points: out = towards the right neighbour, in = left
+    (the column lines use the same handles turned 90 degrees, see `grid_handle_offsets`)."""
+    stride = cols + 1
+    r, c = divmod(index, stride)
+    top, bottom, left, right = r == 0, r == rows, c == 0, c == cols
+    if top and left:
+        return "r", "d"
+    if top and right:
+        return "d", "l"
+    if bottom and right:
+        return "l", "u"
+    if bottom and left:
+        return "u", "r"
+    if top:
+        return "r", "l"
+    if right:
+        return "d", "u"
+    if bottom:
+        return "l", "r"
+    if left:
+        return "u", "d"
+    return "r", "l"
+
+
+def grid_neighbour(rows: int, cols: int, index: int, direction: str) -> int | None:
+    stride = cols + 1
+    r, c = divmod(index, stride)
+    dr, dc = _GRID_DIRS[direction]
+    r, c = r + dr, c + dc
+    if 0 <= r <= rows and 0 <= c <= cols:
+        return r * stride + c
+    return None
+
+
+def grid_handle_offsets(rows: int, cols: int, tangent_mode: Sequence[str] | None,
+                        handles: Sequence[Sequence[float]] | None) -> list[dict[str, Point]]:
+    """Per grid point, the bezier control offset for each of its (up to 4) line segments,
+    keyed by direction "r" / "l" / "d" / "u"; empty for "corner" points (straight lines)."""
+    n = grid_point_count(rows, cols)
+    out: list[dict[str, Point]] = [{} for _ in range(n)]
+    if not tangent_mode or not handles or len(tangent_mode) != n or len(handles) != n:
+        return out
+    stride = cols + 1
+    for i in range(n):
+        if tangent_mode[i] == "corner":
+            continue
+        h = handles[i]
+        o, inn = (h[0], h[1]), (h[2], h[3])
+        d_out, d_in = grid_handle_roles(rows, cols, i)
+        out[i][d_out] = o
+        out[i][d_in] = inn
+        r, c = divmod(i, stride)
+        if 0 < r < rows and 0 < c < cols:
+            # interior: the column line gets the same tangent turned 90 degrees
+            out[i]["d"] = (-o[1], o[0])
+            out[i]["u"] = (-inn[1], inn[0])
+    return out
+
+
+def grid_is_curved(tangent_mode: Sequence[str] | None, handles: Sequence[Sequence[float]] | None) -> bool:
+    return bool(tangent_mode and handles and any(
+        m != "corner" and any(abs(v) > 1e-12 for v in h) for m, h in zip(tangent_mode, handles)))
+
+
+def _grid_segment(points, offsets, a: int, b: int, d_ab: str, d_ba: str):
+    """Cubic control points of the grid line from point a to its neighbour b."""
+    pa, pb = points[a], points[b]
+    oa, ob = offsets[a].get(d_ab, (0.0, 0.0)), offsets[b].get(d_ba, (0.0, 0.0))
+    return (pa, (pa[0] + oa[0], pa[1] + oa[1]), (pb[0] + ob[0], pb[1] + ob[1]), pb)
+
+
+def grid_curves(points: Sequence[Point], rows: int, cols: int, tangent_mode=None, handles=None):
+    """(row segments, column segments): row_seg[r][c] goes (r,c)->(r,c+1), col_seg[r][c]
+    goes (r,c)->(r+1,c), each as 4 cubic control points (straight = handles on the ends)."""
+    stride = cols + 1
+    offs = grid_handle_offsets(rows, cols, tangent_mode, handles)
+    row_seg = [[_grid_segment(points, offs, r * stride + c, r * stride + c + 1, "r", "l")
+                for c in range(cols)] for r in range(rows + 1)]
+    col_seg = [[_grid_segment(points, offs, r * stride + c, (r + 1) * stride + c, "d", "u")
+                for c in range(cols + 1)] for r in range(rows)]
+    return row_seg, col_seg
+
+
+def grid_outline(points: Sequence[Point], rows: int, cols: int, tangent_mode=None, handles=None,
+                 segments: int = 12) -> list[Point]:
+    """The grid's outer rim (clockwise from the top-left corner), bezier edges tessellated."""
+    if rows < 1 or cols < 1 or len(points) != grid_point_count(rows, cols):
+        return list(points)
+    row_seg, col_seg = grid_curves(points, rows, cols, tangent_mode, handles)
+    curved = grid_is_curved(tangent_mode, handles)
+    steps = segments if curved else 1
+    ring: list[Point] = []
+
+    def walk(seg, reverse: bool) -> None:
+        p0, p1, p2, p3 = seg
+        if reverse:
+            p0, p1, p2, p3 = p3, p2, p1, p0
+        for k in range(steps):
+            ring.append(cubic_bezier_point(p0, p1, p2, p3, k / steps) if curved else p0)
+    for c in range(cols):
+        walk(row_seg[0][c], False)
+    for r in range(rows):
+        walk(col_seg[r][cols], False)
+    for c in reversed(range(cols)):
+        walk(row_seg[rows][c], True)
+    for r in reversed(range(rows)):
+        walk(col_seg[r][0], True)
+    return ring
+
+
+def grid_vertices(points: Sequence[Point], rows: int, cols: int,
+                  tangent_mode: Sequence[str] | None = None,
+                  handles: Sequence[Sequence[float]] | None = None, subdiv: int = 8) -> list[float]:
     """Triangle list for a Shape with kind == "grid": `points` is now a flat
     (rows+1)x(cols+1) grid of *real* points (row-major: index = r*(cols+1)+c),
     not just the 4 outer corners -- every row/column intersection is its own
@@ -233,18 +362,51 @@ def grid_vertices(points: Sequence[Point], rows: int, cols: int) -> list[float]:
     tri_count = max(rows * cols * 4, 1)
     out: list[float] = []
     idx = 0
+    curved = grid_is_curved(tangent_mode, handles)
+    row_seg, col_seg = grid_curves(points, rows, cols, tangent_mode, handles) if curved else (None, None)
+
+    def coons(ri: int, ci: int, corners, lu: float, lv: float) -> Point:
+        """Coons patch through the cell's 4 (possibly curved) edges."""
+        top, bottom = row_seg[ri][ci], row_seg[ri + 1][ci]
+        left, right = col_seg[ri][ci], col_seg[ri][ci + 1]
+        c0, c1 = cubic_bezier_point(*top, lu), cubic_bezier_point(*bottom, lu)
+        d0, d1 = cubic_bezier_point(*left, lv), cubic_bezier_point(*right, lv)
+        b = local_bilinear(corners, lu, lv)
+        return ((1 - lv) * c0[0] + lv * c1[0] + (1 - lu) * d0[0] + lu * d1[0] - b[0],
+                (1 - lv) * c0[1] + lv * c1[1] + (1 - lu) * d0[1] + lu * d1[1] - b[1])
 
     def vert(ri: int, ci: int, corners, lu: float, lv: float, tnorm: float) -> None:
-        x, y = local_bilinear(corners, lu, lv)
+        x, y = coons(ri, ci, corners, lu, lv) if curved else local_bilinear(corners, lu, lv)
         u, v = (ci + lu) / cols, (ri + lv) / rows
         r = max(0.0, min(1.0, 1.0 - 2.0 * min(u, 1.0 - u, v, 1.0 - v)))
         out.extend((x, y, u, v, r, (u + v) / 2.0, 0.5, tnorm))
+
+    def cell_is_curved(ri: int, ci: int) -> bool:
+        def bent(seg) -> bool:
+            p0, p1, p2, p3 = seg
+            return p1 != p0 or p2 != p3
+        return curved and any(bent(s) for s in (row_seg[ri][ci], row_seg[ri + 1][ci],
+                                                 col_seg[ri][ci], col_seg[ri][ci + 1]))
 
     for ri in range(rows):
         for ci in range(cols):
             corners = cell_corners(ri, ci)
             t = [idx / tri_count, (idx + 1) / tri_count, (idx + 2) / tri_count, (idx + 3) / tri_count]
             idx += 4
+            if cell_is_curved(ri, ci):
+                # a curved cell: n x n sub-quads, each fanned from its own centre
+                n = max(2, subdiv)
+                for sj in range(n):
+                    for si in range(n):
+                        quad = ((si / n, sj / n), ((si + 1) / n, sj / n),
+                                ((si + 1) / n, (sj + 1) / n), (si / n, (sj + 1) / n))
+                        mid = ((si + 0.5) / n, (sj + 0.5) / n)
+                        for k in range(4):
+                            a, b = quad[k], quad[(k + 1) % 4]
+                            vert(ri, ci, corners, mid[0], mid[1], t[k])
+                            vert(ri, ci, corners, a[0], a[1], t[k])
+                            vert(ri, ci, corners, b[0], b[1], t[k])
+                continue
             # 4 triangles fanned from the cell's own centre (local 0.5, 0.5) --
             # one vertex is then always strictly interior (r < 1), so no
             # triangle can ever have all 3 corners sitting on the grid's outer
@@ -263,6 +425,24 @@ def grid_vertices(points: Sequence[Point], rows: int, cols: int) -> list[float]:
                 vert(ri, ci, corners, lu0, lv0, t[k])
                 vert(ri, ci, corners, lu1, lv1, t[k])
     return out
+
+
+def quad_local_size(corners: Sequence[Point], canvas: tuple[float, float]) -> tuple[float, float]:
+    """(width, height) in canvas pixels of a TL, TR, BR, BL quad (mean of opposite edges):
+    the size of the scene rectangle's own, undistorted pixel space."""
+    cw, ch = canvas
+
+    def length(a: Point, b: Point) -> float:
+        return math.hypot((b[0] - a[0]) * cw, (b[1] - a[1]) * ch)
+    tl, tr, br, bl = corners
+    return (max(1.0, (length(tl, tr) + length(bl, br)) / 2), max(1.0, (length(tl, bl) + length(tr, br)) / 2))
+
+
+def quad_mapper(corners: Sequence[Point]):
+    """f(u, v) -> canvas point: (0..1, 0..1) of the quad's own space -> its corners
+    (perspective-correct, TL, TR, BR, BL)."""
+    h = homography([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], list(corners))
+    return lambda u, v: apply_homography(h, (u, v))
 
 
 def background_image_rect(canvas: tuple[float, float], image_size: tuple[float, float], fit: str,
@@ -325,3 +505,77 @@ def nearest_point(p: Point, points: Sequence[Point], max_dist: float) -> int | N
         if d <= best_d:
             best, best_d = i, d
     return best
+
+
+# ---------------------------------------------------------------- quad / homography
+def homography(src: Sequence[Point], dst: Sequence[Point]) -> list[float]:
+    """3x3 projective transform (row-major, 9 floats, h22 = 1) mapping the 4 points
+    `src` onto `dst`. Degenerate input (collinear corners) gives the identity."""
+    import numpy as np
+    a, b = [], []
+    for (x, y), (u, v) in zip(src, dst):
+        a.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+        b.append(u)
+        a.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+        b.append(v)
+    try:
+        h = np.linalg.solve(np.array(a, dtype=float), np.array(b, dtype=float))
+    except np.linalg.LinAlgError:
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    return [*map(float, h), 1.0]
+
+
+def apply_homography(h: Sequence[float], p: Point) -> Point:
+    x, y = p
+    w = h[6] * x + h[7] * y + h[8]
+    if abs(w) < 1e-12:
+        w = 1e-12
+    return ((h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w)
+
+
+def scale_about(points: Sequence[Point], anchor: Point, sx: float, sy: float) -> list[Point]:
+    ax, ay = anchor
+    return [(ax + (x - ax) * sx, ay + (y - ay) * sy) for x, y in points]
+
+
+def corner_drag_scale(grabbed: Point, anchor: Point, mouse: Point, proportional: bool,
+                      min_scale: float = 0.02) -> tuple[float, float]:
+    """(sx, sy) for dragging the `grabbed` corner to `mouse` while `anchor` (the opposite
+    corner) stays put. Proportional: one factor, from the mouse's projection on the
+    anchor->corner diagonal. Otherwise each axis follows the mouse on its own (stretch);
+    an axis the corner doesn't extend along (zero span) is left unscaled."""
+    dx, dy = grabbed[0] - anchor[0], grabbed[1] - anchor[1]
+    mx, my = mouse[0] - anchor[0], mouse[1] - anchor[1]
+    if proportional:
+        d2 = dx * dx + dy * dy
+        s = (mx * dx + my * dy) / d2 if d2 > 1e-12 else 1.0
+        s = max(s, min_scale)
+        return s, s
+
+    def axis(m: float, d: float) -> float:
+        if abs(d) < 1e-9:
+            return 1.0
+        s = m / d
+        return s if abs(s) >= min_scale else math.copysign(min_scale, s or 1.0)
+    return axis(mx, dx), axis(my, dy)
+
+
+def opposite_bbox_corner(points: Sequence[Point], grabbed: Point) -> Point:
+    """The corner of the points' bounding box diagonally opposite to `grabbed`."""
+    x0, y0, x1, y1 = bbox(points)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return (x1 if grabbed[0] < cx else x0, y1 if grabbed[1] < cy else y0)
+
+
+def fit_scene_rect(width_cm: float, height_cm: float, canvas: tuple[int, int],
+                   center: Point = (0.5, 0.5), fill: float = 0.8) -> list[Point]:
+    """Axis-aligned TL, TR, BR, BL corners (canvas 0..1 coords) of a width_cm x height_cm
+    rectangle with the right on-screen proportions, as large as fits in `fill` of the
+    canvas, centred on `center`."""
+    cw, ch = canvas
+    aspect_n = (width_cm / max(height_cm, 1e-9)) * (ch / max(cw, 1))   # width / height in 0..1 units
+    w, h = fill, fill / aspect_n
+    if h > fill:
+        h, w = fill, fill * aspect_n
+    cx, cy = center
+    return [(cx - w / 2, cy - h / 2), (cx + w / 2, cy - h / 2), (cx + w / 2, cy + h / 2), (cx - w / 2, cy + h / 2)]

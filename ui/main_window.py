@@ -132,8 +132,14 @@ class MainWindow(QMainWindow):
 
         self._setup_io()
 
-        self.addToolBar(EditorToolBar(self.ctl, self))
+        self.toolbar = EditorToolBar(self.ctl, self)
+        self.addToolBar(self.toolbar)
         self.canvas = MappingCanvas(self.ctl)
+        self.toolbar.sceneAction.connect(self._on_scene_action)
+        self.toolbar.objectAction.connect(self._on_object_action)
+        self.canvas.overlay.on_split_done = self._on_split_done
+        self.toolbar.sceneVisibleToggled.connect(self.ctl.set_scene_visible)
+        self.toolbar.sceneClipToggled.connect(lambda on: setattr(self.ctl.scene_rect, "clip_output", on))
         central = QWidget()
         col = QVBoxLayout(central)
         col.setContentsMargins(0, 0, 0, 0)
@@ -179,8 +185,12 @@ class MainWindow(QMainWindow):
         self.sequencer_panel.autopilotToggled.connect(lambda on: self.show_obj.set_autopilot(on))
         self.sequencer_panel.stepRequested.connect(
             lambda d: self.show_obj.next() if d > 0 else self.show_obj.previous())
-        self._dock("Sequencer", self.sequencer_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
-        self._dock("Timeline", self.timeline, Qt.DockWidgetArea.BottomDockWidgetArea)
+        seq_dock = self._dock("Sequencer", self.sequencer_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
+        tl_dock = self._dock("Timeline", self.timeline, Qt.DockWidgetArea.BottomDockWidgetArea)
+        # Sequencer stacked above the Timeline: both get the full width of the bottom area
+        self.splitDockWidget(seq_dock, tl_dock, Qt.Orientation.Vertical)
+        self._seq_dock, self._tl_dock = seq_dock, tl_dock
+        self._bottom_layout_done = False
         self.sequence_settings_panel = SequenceSettingsPanel(self.ctl)
         self.sequence_settings_panel.previewRequested.connect(self.preview_transition)
         self._dock("Sequence Settings", self.sequence_settings_panel, Qt.DockWidgetArea.BottomDockWidgetArea)
@@ -267,15 +277,66 @@ class MainWindow(QMainWindow):
             show.display(None)                          # blackout is immediate
         show.display(sid)
 
-    def toggle_timeline_height(self) -> None:
-        """Timeline "adjust height" button: switch the bottom panels between a compact
-        height and half of the window."""
-        docks = [d for d in self._bottom_docks if not d.isHidden()]
-        if not docks:
+    def _on_scene_action(self, key: str) -> None:
+        c = self.canvas
+        if key == "scene_size":
+            self.edit_scene_size()
+        elif key == "zoom_in":
+            c.zoom_in()
+        elif key == "zoom_out":
+            c.zoom_out()
+        elif key == "fit_scene":
+            c.fit_scene()
+        elif key == "center_scene":
+            c.center_scene()
+        elif key == "scene_reset":
+            self.ctl.reset_scene_rect()
+
+    def edit_scene_size(self) -> None:
+        from vmapper.ui.scene_size_dialog import SceneSizeDialog
+        rect = self.ctl.scene_rect
+        dlg = SceneSizeDialog(rect.width_cm, rect.height_cm, self)
+        if dlg.exec():
+            self.ctl.set_scene_size(*dlg.size_cm())
+            self.canvas.fit_scene()
+
+    BOTTOM_MAIN_SHARE = 0.65          # Sequencer + Timeline column; the other panels share the rest
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        if not self._bottom_layout_done:
+            self._bottom_layout_done = True
+            # once the window has its real size and the docks are laid out (a 0 ms timer can
+            # still run before macOS delivers the final geometry)
+            QTimer.singleShot(0, self.apply_default_bottom_layout)
+            QTimer.singleShot(150, self.apply_default_bottom_layout)
+
+    def apply_default_bottom_layout(self) -> None:
+        """Default bottom area: the Sequencer + Timeline column gets 65 % of the width, the
+        other panels split the remaining 35 % equally; compact heights so the canvas keeps
+        most of the room."""
+        others = [d for d in self._bottom_docks if d not in (self._seq_dock, self._tl_dock) and not d.isHidden()]
+        seq_h, tl_h = 175, 190
+        if others:                                  # height of the whole bottom area
+            self.resizeDocks([others[0]], [seq_h + tl_h + 30], Qt.Orientation.Vertical)
+        self.resizeDocks([self._seq_dock, self._tl_dock], [seq_h, tl_h], Qt.Orientation.Vertical)
+        if not others:
             return
-        compact, tall = 230, max(230, self.height() // 2)
-        target = compact if docks[0].height() > (compact + tall) // 2 else tall
-        self.resizeDocks(docks, [target] * len(docks), Qt.Orientation.Vertical)
+        w = self.width()
+        main = int(w * self.BOTTOM_MAIN_SHARE)
+        each = int((w - main) / len(others))
+        self.resizeDocks([self._seq_dock] + others, [main] + [each] * len(others), Qt.Orientation.Horizontal)
+        self.resizeDocks([self._seq_dock, self._tl_dock], [seq_h, tl_h], Qt.Orientation.Vertical)
+
+    def toggle_timeline_height(self) -> None:
+        """Timeline "adjust height" button: switch the Timeline between a compact height and
+        about half of the window (the Sequencer above it keeps its own height)."""
+        if self._tl_dock.isHidden():
+            return
+        compact = 220
+        tall = max(compact + 120, self.height() // 2)
+        target = compact if self._tl_dock.height() > (compact + tall) // 2 else tall
+        self.resizeDocks([self._tl_dock], [target], Qt.Orientation.Vertical)
 
     def bottom_bar_visible(self) -> bool:
         return not self._bottom_hidden
@@ -346,86 +407,127 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "Import Media\u2026", None, self._import_media)
         self._act(m, "Import Maps\u2026", None, self._import_maps)
+        self._act(m, "Export Map\u2026", None, self._export_map)
         m.addSeparator()
-        self._stub_act(m, "Export As Video\u2026 (Pro+)",
-                       "Not implemented: frame-accurate video export needs a capture + encoding "
-                       "pipeline (e.g. ffmpeg) that isn't wired in yet.")
+        self._act(m, "Export As Video\u2026", None, self._export_video)
         self._act(m, "Export As Image\u2026", QKeySequence("Shift+Ctrl+P"), self._export_image)
+
+    def _default_dir(self) -> str:
+        return str(self._path.parent) if self._path is not None else str(Path.home())
 
     def _import_media(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(
-            self, "Import media", "",
-            "Media (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.mp4 *.mov *.m4v *.avi *.mkv *.webm)")
+            self, "Import media", self._default_dir(),
+            "Media (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.tif *.tiff *.mp4 *.mov *.m4v *.avi *.mkv *.webm)")
         if not names:
             return
-        from vmapper.core.media import ImageSource, VideoSource
-        from vmapper.core.model import new_id
-        video_ext = (".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm")
-        for name in names:
-            src = VideoSource(name) if name.lower().endswith(video_ext) else ImageSource(name)
-            self.ctl.media.add(new_id("media"), src)
-        QMessageBox.information(self, "Import Media",
-                                f"Added {len(names)} media item(s). Assign them to a shape from "
-                                "the Effects panel's Media category.")
+        ids = self.ctl.import_media_files(names)
+        # the imported files land in the Sources panel's library: show it
+        self.panels_tabs.setCurrentWidget(self.sources_panel)
+        self.statusBar().showMessage(f"Imported {len(ids)} media file(s) into the Sources library: "
+                                     "select a shape, then click a thumbnail to show it.", 8000)
 
     def _import_maps(self) -> None:
-        name, _ = QFileDialog.getOpenFileName(self, "Import maps from project", "",
-                                              "VMapper (*.vmap *.json)")
+        names, _ = QFileDialog.getOpenFileNames(
+            self, "Import maps", self._default_dir(),
+            "Maps and projects (*.vmmap *.vmap *.json);;VMapper map (*.vmmap);;VMapper project (*.vmap *.json)")
+        if not names:
+            return
+        try:
+            ids = self.ctl.import_maps(names)
+        except (OSError, ValueError, KeyError) as e:
+            QMessageBox.warning(self, "Import Maps", f"Could not read the file:\n{e}")
+            return
+        maps = ", ".join(self.ctl.project.maps[i].name for i in ids)
+        QMessageBox.information(self, "Import Maps",
+                                f"Imported {len(ids)} map(s): {maps}.\nPick one for a sequence in "
+                                "Sequence Settings \u203a Map.")
+
+    def _export_map(self) -> None:
+        m = self.ctl.map
+        default = str(Path(self._default_dir()) / f"{m.name}.vmmap")
+        name, _ = QFileDialog.getSaveFileName(self, f"Export map \u201c{m.name}\u201d", default,
+                                              "VMapper map (*.vmmap)")
         if not name:
             return
-        from vmapper.core.model import Map, new_id
-        from vmapper.core.model import Project as _Project
-        other = _Project.load(Path(name))
-        self.ctl.begin_change()
-        n = 0
-        for m in other.maps.values():
-            # fresh ids for the map and every shape: the source file's new_id() counter
-            # started from its own 1, so it can easily collide with this project's ids
-            data = m.to_json()
-            data["id"] = new_id("map")
-            for sd in data["shapes"]:
-                sd["id"] = new_id("shape")
-            new_map = Map.from_json(data)
-            self.ctl.project.maps[new_map.id] = new_map
-            n += 1
-        self.ctl.shapesChanged.emit()
-        QMessageBox.information(self, "Import Maps", f"Imported {n} map(s) with fresh ids. Create "
-                                "a sequence to use them (sequences aren't imported).")
+        if not name.lower().endswith(".vmmap"):
+            name += ".vmmap"
+        try:
+            self.ctl.export_map(m.id, name)
+        except OSError as e:
+            QMessageBox.warning(self, "Export Map", f"Could not save the map:\n{e}")
+            return
+        self.statusBar().showMessage(f"Map \u201c{m.name}\u201d saved to {name}", 6000)
 
     def _export_image(self) -> None:
-        name, _ = QFileDialog.getSaveFileName(self, "Export as image", "output.png", "PNG (*.png)")
-        if not name:
+        from vmapper.render import exporter
+        from vmapper.ui.export_dialogs import ExportImageDialog
+        dlg = ExportImageDialog(self.ctl.project, str(Path(self._default_dir()) / "output.png"), self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        from vmapper.render.scene_view import SceneView
-        cw, ch = self.ctl.project.canvas
-        w, h = min(int(cw), 4096), min(int(ch), 4096)
-        view = SceneView(self.ctl.project, self.ctl.sequence_id, animate=False, fixed_time=0.0,
-                         media=self.ctl.media)
-        view.resize(w, h)
-        view.show()
+        import time
+        scene = self.canvas.scene
+        t = scene._fixed_time if scene._fixed_time is not None else time.monotonic() - scene._t0
+        path = dlg.file_path()
+        # what the canvas shows: the live playback, or else the edited sequence
+        ok = exporter.export_image(self.ctl.project, self.show_obj if self._live else None, self.ctl.media,
+                                   path, dlg.width_spin.value(), t, self.ctl.sequence_id)
+        if ok:
+            self.statusBar().showMessage(f"Image saved to {path}", 6000)
+        else:
+            QMessageBox.warning(self, "Export As Image", f"Could not save {path}.")
 
-        def grab_and_save() -> None:
-            view.grabFramebuffer().save(name)
-            view.close()
-        QTimer.singleShot(200, grab_and_save)
+    def _export_video(self) -> None:
+        from PySide6.QtWidgets import QProgressDialog
+        from vmapper.render import exporter
+        from vmapper.ui.export_dialogs import ExportVideoDialog
+        dlg = ExportVideoDialog(self.ctl.project, self.ctl.sequence_id,
+                                str(Path(self._default_dir()) / "output.mp4"), self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        settings = dlg.settings()
+        bar = QProgressDialog("Rendering video\u2026", "Cancel", 0, 100, self)
+        bar.setWindowTitle("Export As Video")
+        bar.setWindowModality(Qt.WindowModality.WindowModal)
+        bar.setMinimumDuration(0)
+
+        def progress(done: int, total: int) -> bool:
+            bar.setMaximum(total)
+            bar.setValue(done)
+            bar.setLabelText(f"Rendering frame {done + 1} of {total}\u2026")
+            return not bar.wasCanceled()
+        try:
+            ok, msg = exporter.export_video(self.ctl.project, self.ctl.media, settings,
+                                            timeline_clip=self.ctl.timeline_audio.clip,
+                                            seq_clip_for=self.ctl.sequence_audio.clip_for,
+                                            progress=progress)
+        finally:
+            bar.close()
+        if ok:
+            QMessageBox.information(self, "Export As Video", msg)
+        else:
+            QMessageBox.warning(self, "Export As Video", msg)
 
     def _collect_media_files(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Collect media files into\u2026")
+        files = self.ctl.media_files()
+        if not files:
+            QMessageBox.information(self, "Collect Media Files", "The project uses no media files.")
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "Collect media files: a \u201cMedia\u201d folder is created inside", self._default_dir())
         if not folder:
             return
-        import shutil
         dest = Path(folder) / "Media"
-        dest.mkdir(parents=True, exist_ok=True)
-        n = 0
-        for src in self.ctl.media.sources.values():
-            path = getattr(src, "path", None)
-            if path and Path(path).is_file():
-                try:
-                    shutil.copy2(path, dest / Path(path).name)
-                    n += 1
-                except OSError:
-                    pass
-        QMessageBox.information(self, "Collect Media Files", f"Copied {n} file(s) into {dest}.")
+        try:
+            copied, failed = self.ctl.collect_media(dest)
+        except OSError as e:
+            QMessageBox.warning(self, "Collect Media Files", f"Could not create {dest}:\n{e}")
+            return
+        msg = (f"{copied} file(s) collected in {dest}; the project now uses these copies "
+               "(save it to keep the new paths).")
+        if failed:
+            msg += f"\n{failed} file(s) could not be copied."
+        QMessageBox.information(self, "Collect Media Files", msg)
 
     # ---- Edit -----------------------------------------------------------
     def _build_edit_menu(self) -> None:
@@ -644,6 +746,69 @@ class MainWindow(QMainWindow):
     def _toggle_magnet(self, on: bool) -> None:
         self.canvas.overlay.magnet_enabled = on
 
+    # ---- object tools (top bar, right group) ----------------------------------
+    def _on_object_action(self, key: str) -> None:
+        from vmapper.core import vision
+        if not vision.available():
+            QMessageBox.warning(self, "Object tools", "This needs OpenCV:\n  pip install opencv-python")
+            self.toolbar.object_actions["split"].setChecked(False)
+            return
+        if key == "detect":
+            self._detect_objects()
+        elif key == "merge":
+            try:
+                self.ctl.merge_shapes(list(self.ctl.selection))
+            except ValueError as e:
+                QMessageBox.information(self, "Merge", str(e))
+                return
+            self.statusBar().showMessage("Objects merged into one.", 5000)
+        elif key == "split":
+            self._split_objects()
+
+    def _detect_objects(self) -> None:
+        from vmapper.ui.detect_dialog import DetectObjectsDialog
+        ov = self.canvas.overlay
+        bg = self.ctl.project.bg_image
+        if not (bg.visible and bg.has_content) or ov.background_frame() is None:
+            QMessageBox.information(
+                self, "Detect objects",
+                "Choose an image or a camera in View \u203a Image Settings, turn on View \u203a Show "
+                "Image and frame it with the scene rectangle first." +
+                (f"\n\nCamera: {ov.camera.error}" if bg.source == "camera" and ov.camera.error else ""))
+            return
+        dlg = DetectObjectsDialog(self.ctl.project, ov.background_frame, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        ids = self.ctl.add_detected_shapes(dlg.canvas_polygons(), dlg.object_colors())
+        self.statusBar().showMessage(f"Created {len(ids)} object(s) in group "
+                                     f"\u201c{self.ctl.active_group.name}\u201d.", 6000)
+
+    def _split_objects(self) -> None:
+        act = self.toolbar.object_actions["split"]
+        ov = self.canvas.overlay
+        if ov.split_mode:                          # pressed again: cancel
+            ov.cancel_split()
+            return
+        sel = [self.ctl.map.shapes[s] for s in self.ctl.selection if s in self.ctl.map.shapes]
+        if len(sel) == 1 and sel[0].kind == "grid":
+            cells = self.ctl.split_grid(sel[0].id)
+            act.setChecked(False)
+            self.statusBar().showMessage(f"Grid split into {len(cells)} objects.", 5000)
+            return
+        act.setChecked(True)
+        ov.start_split()
+        self.statusBar().showMessage("Split: drag a line across the object(s) to cut them "
+                                     "(Esc to cancel).")
+
+    def _on_split_done(self, new_ids) -> None:
+        self.toolbar.object_actions["split"].setChecked(False)
+        if new_ids is None:
+            self.statusBar().showMessage("Split cancelled.", 3000)
+        elif new_ids:
+            self.statusBar().showMessage(f"Cut into {len(new_ids)} objects.", 5000)
+        else:
+            self.statusBar().showMessage("The line didn't cut any object across.", 5000)
+
     def _toggle_show_image(self, on: bool) -> None:
         self.ctl.project.bg_image.visible = on
         self.canvas.overlay.update()
@@ -652,6 +817,8 @@ class MainWindow(QMainWindow):
         from vmapper.ui.image_settings_dialog import ImageSettingsDialog
         dlg = ImageSettingsDialog(self.ctl.project, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            if self.ctl.project.bg_image.has_content:
+                self.ctl.project.bg_image.visible = True      # just chosen: show it
             self.show_image_act.setChecked(self.ctl.project.bg_image.visible)
         self.canvas.overlay.update()
 

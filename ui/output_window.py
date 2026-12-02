@@ -190,7 +190,7 @@ class OutputWindow(QWidget):
         self.setAutoFillBackground(True)
 
         self.ctl = ctl
-        self.scene = SceneView(project, animate=True, show=show, warp=True, parent=self)
+        self.scene = SceneView(project, animate=True, show=show, warp=True, clip_to_scene=True, parent=self)
         self.overlay = WarpOverlay(ctl, self) if ctl is not None else None
         self.display_overlay = DisplayOverlay(ctl, self) if ctl is not None else None
         lay = QVBoxLayout(self)

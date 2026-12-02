@@ -13,6 +13,14 @@ class FlowLayout(QLayout):
         self._spacing = spacing
         self.setContentsMargins(0, 0, 0, 0)
 
+    # ---- QBoxLayout-like helpers (so a row of widgets can switch to wrapping as-is) ----
+    def addStretch(self, _stretch: int = 0) -> None:
+        """No-op: a wrapping row has no spare width to distribute."""
+
+    def addSpacing(self, size: int) -> None:
+        from PySide6.QtWidgets import QSpacerItem
+        self.addItem(QSpacerItem(size, 1, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum))
+
     # ---- QLayout API --------------------------------------------------------------
     def addItem(self, item: QLayoutItem) -> None:
         self._items.append(item)

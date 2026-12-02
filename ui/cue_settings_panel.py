@@ -32,6 +32,7 @@ class CueSettingsPanel(QWidget):
 
         self._body = QWidget()
         form = QFormLayout(self._body)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.name = QLineEdit()
         self.name.editingFinished.connect(self._apply_name)
         form.addRow("Name", self.name)
@@ -39,10 +40,11 @@ class CueSettingsPanel(QWidget):
         colors = QWidget()
         crow = QHBoxLayout(colors)
         crow.setContentsMargins(0, 0, 0, 0)
+        crow.setSpacing(3)
         self._color_btns = []
         for hexcolor in SWATCHES:
             b = QPushButton()
-            b.setFixedSize(18, 18)
+            b.setFixedSize(16, 16)
             b.setStyleSheet(f"background-color: {hexcolor}; border-radius: 3px; border: none;")
             b.clicked.connect(lambda _c=False, c=hexcolor: self._apply_color(c))
             crow.addWidget(b)
@@ -61,6 +63,8 @@ class CueSettingsPanel(QWidget):
         form.addRow("Timestamp", self.timestamp)
 
         self.action = QComboBox()
+        self.action.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.action.setMinimumContentsLength(8)
         self.action.addItems(list(CUE_ACTIONS))
         self.action.currentTextChanged.connect(self._apply_action)
         form.addRow("Action", self.action)
@@ -75,6 +79,9 @@ class CueSettingsPanel(QWidget):
         form.addRow("Duration", self.duration)
 
         self.target = QComboBox()
+        # long sequence / cue names must not widen the panel (and so the whole window)
+        self.target.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.target.setMinimumContentsLength(8)
         self.target.currentIndexChanged.connect(self._apply_target)
         form.addRow("Target", self.target)
 

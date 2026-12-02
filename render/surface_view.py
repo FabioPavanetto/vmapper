@@ -172,7 +172,8 @@ class SurfaceView(QRhiWidget):
 
 
 def _canvas_matrix(widget_w: float = 0.0, widget_h: float = 0.0,
-                   canvas_aspect: float | None = None, zoom: float = 1.0) -> QMatrix4x4:
+                   canvas_aspect: float | None = None, zoom: float = 1.0,
+                   center: tuple[float, float] = (0.5, 0.5)) -> QMatrix4x4:
     """Map canvas (0..1, y down) to clip space (-1..1, y up).
 
     When widget size and canvas aspect are given, the canvas is letterboxed inside
@@ -192,6 +193,6 @@ def _canvas_matrix(widget_w: float = 0.0, widget_h: float = 0.0,
     sx *= zoom
     sy *= zoom
     m.scale(sx, sy)
-    m.translate(-1.0, 1.0)
+    m.translate(-2.0 * center[0], 2.0 * center[1])     # `center` (canvas coords) -> view centre
     m.scale(2.0, -2.0)
     return m

@@ -31,6 +31,7 @@ class SequenceSettingsPanel(QWidget):
         outer.addWidget(self.title)
 
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)   # labels go above when narrow
         self.name = QLineEdit()
         self.name.editingFinished.connect(self._apply_name)
         form.addRow("Name", self.name)
@@ -42,16 +43,43 @@ class SequenceSettingsPanel(QWidget):
         colors = QWidget()
         crow = QHBoxLayout(colors)
         crow.setContentsMargins(0, 0, 0, 0)
+        crow.setSpacing(3)
         for hexcolor in SWATCHES:
             b = QPushButton()
-            b.setFixedSize(18, 18)
+            b.setFixedSize(16, 16)
             b.setStyleSheet(f"background-color: {hexcolor}; border-radius: 3px; border: none;")
             b.clicked.connect(lambda _c=False, c=hexcolor: self._apply_color(c))
             crow.addWidget(b)
         form.addRow("Color", colors)
 
-        self.map_label = QLabel()
-        form.addRow("Map", self.map_label)
+        maps = QWidget()
+        mrow = QHBoxLayout(maps)
+        mrow.setContentsMargins(0, 0, 0, 0)
+        mrow.setSpacing(3)
+        self.map_combo = QComboBox()
+        self.map_combo.setToolTip("The map (set of shapes) this sequence shows")
+        self.map_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.map_combo.setMinimumContentsLength(3)
+        self.map_combo.activated.connect(self._map_chosen)
+        mrow.addWidget(self.map_combo, 1)
+        self.map_new = QPushButton("+")
+        self.map_new.setFixedWidth(22)
+        self.map_new.setToolTip("New empty map for this sequence")
+        self.map_new.clicked.connect(lambda: self.ctl.new_map())
+        mrow.addWidget(self.map_new)
+        self.map_rename = QPushButton("\u270e")
+        self.map_rename.setFixedWidth(22)
+        self.map_rename.setToolTip("Rename this map")
+        self.map_rename.clicked.connect(self._rename_map)
+        mrow.addWidget(self.map_rename)
+        self.map_delete = QPushButton("\u00d7")
+        self.map_delete.setFixedWidth(22)
+        self.map_delete.setToolTip("Delete a map no sequence uses")
+        self.map_delete.clicked.connect(self._delete_map_menu)
+        mrow.addWidget(self.map_delete)
+        for b in (self.map_new, self.map_rename, self.map_delete):
+            b.setStyleSheet("QPushButton { padding: 0px; }")   # keep the glyph visible at 22 px
+        form.addRow("Map", maps)
 
         self.transition_btn = QPushButton()
         self.transition_btn.setToolTip("Choose the transition played when this sequence starts")
@@ -93,6 +121,8 @@ class SequenceSettingsPanel(QWidget):
 
         controller.sequenceChanged.connect(lambda _s: self._refresh())
         controller.projectChanged.connect(self._refresh)
+        controller.mapsChanged.connect(self._refresh)
+        controller.sequencesChanged.connect(self._refresh)
         self._refresh()
 
     def _refresh(self) -> None:
@@ -100,7 +130,7 @@ class SequenceSettingsPanel(QWidget):
         seq = self.ctl.sequence
         self.name.setText(seq.name)
         self.comment.setText(seq.comment)
-        self.map_label.setText(self.ctl.project.maps[seq.map_id].name)
+        self._refresh_maps()
         self.transition_btn.setText(f"{transitions.label(seq.transition)}   \u25be")
         self.transition_duration.setValue(seq.transition_duration)
         self.transition_params.rebuild()
@@ -109,6 +139,43 @@ class SequenceSettingsPanel(QWidget):
         self.audio_label.setToolTip(seq.audio or "")
         self.audio_clear.setEnabled(bool(seq.audio))
         self._loading = False
+
+    # ---- maps ----------------------------------------------------------------------
+    def _refresh_maps(self) -> None:
+        p, seq = self.ctl.project, self.ctl.sequence
+        self.map_combo.blockSignals(True)
+        self.map_combo.clear()
+        for mid, m in p.maps.items():
+            users = sum(1 for s in p.sequences.values() if s.map_id == mid)
+            self.map_combo.addItem(f"{m.name}  ({users})", mid)
+        self.map_combo.setCurrentIndex(max(0, self.map_combo.findData(seq.map_id)))
+        self.map_combo.blockSignals(False)
+        self.map_delete.setEnabled(any(not p.map_in_use(mid) for mid in p.maps) and len(p.maps) > 1)
+
+    def _map_chosen(self, index: int) -> None:
+        mid = self.map_combo.itemData(index)
+        if mid:
+            self.ctl.set_sequence_map(mid)
+
+    def _rename_map(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+        m = self.ctl.map
+        name, ok = QInputDialog.getText(self, "Rename map", "Name:", text=m.name)
+        if ok and name:
+            self.ctl.rename_map(m.id, name)
+
+    def unused_maps(self) -> list[str]:
+        p = self.ctl.project
+        return [mid for mid in p.maps if not p.map_in_use(mid)]
+
+    def _delete_map_menu(self) -> None:
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        for mid in self.unused_maps():
+            menu.addAction(f"Delete \u201c{self.ctl.project.maps[mid].name}\u201d",
+                           lambda m=mid: self.ctl.delete_map(m))
+        if menu.actions():
+            menu.exec(self.map_delete.mapToGlobal(self.map_delete.rect().bottomLeft()))
 
     def _apply_name(self) -> None:
         if self.name.text() and self.name.text() != self.ctl.sequence.name:
