@@ -78,6 +78,7 @@ class SceneController(QObject):
         self._undo = UndoStack()
         self._coalescing = False       # suppress snapshots during a continuous drag
         self.media = MediaLibrary()
+        self._source_failed: dict[str, float] = {}   # media id -> when a live source last failed to open
         self.timeline_audio = TimelineAudio(lambda: self._project)
         self.projectChanged.connect(self.timeline_audio.reload)
         self.sequence_audio = SequenceAudio(lambda: self._project)
@@ -114,9 +115,19 @@ class SceneController(QObject):
         item = self._project.media.get(mid)
         if item is None:
             return None
+        if item.kind in ("ndi", "syphon", "camera"):
+            # live sources can be offline (sender not running): don't retry on every frame
+            import time as _t
+            now = _t.monotonic()
+            if now - self._source_failed.get(mid, -1e9) < LIVE_RETRY_S:
+                return None
         src = _make_source(item)
         if src is not None:
+            self._source_failed.pop(mid, None)
             self.media.add(mid, src)
+        elif item.kind in ("ndi", "syphon", "camera"):
+            import time as _t
+            self._source_failed[mid] = _t.monotonic()
         return src
 
     def add_media_item(self, kind: str, path: str, name: str | None = None) -> str:
@@ -971,6 +982,7 @@ def _make_source(item):
     return None
 
 
+LIVE_RETRY_S = 3.0              # how often an offline NDI / Syphon source is tried again
 MAP_FORMAT = "vmapper-map"      # File > Export Map... (.vmmap)
 
 

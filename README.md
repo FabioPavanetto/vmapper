@@ -60,7 +60,7 @@ You point a projector at something real: a building, a stage set, a pile of boxe
 - **ISF / GLSL shaders**: use generators and filters per shape, or chain them as **master shaders** over the whole output. Import your own.
 
 ### 🎞️ Media
-- A **media library** in the Sources panel: images, videos, cameras, plus **Syphon** and **NDI** as optional extras.
+- A **media library** in the Sources panel: images, videos, cameras, plus **NDI** and **Syphon** inputs. They list the senders found on your network / Mac, so you pick one and press *Use* (works with OBS, vMix, Resolume, TouchDesigner…).
 - **Collect media files**: copies everything a project uses into one folder, so the project becomes portable.
 
 ### ⏱️ Show control
@@ -115,14 +115,14 @@ pip install -e ".[vision]"         # core app + object detection / merge / split
 vmapper                            # or: python -m vmapper.app
 ```
 
+NDI and Syphon (macOS) input are installed with the app: no extra runtime to download.
+
 ### Optional extras
 
 | Extra    | Command                            | Enables                                   |
 |----------|------------------------------------|-------------------------------------------|
 | `vision` | `pip install -e ".[vision]"`       | Detect objects, Merge, Split (OpenCV)     |
 | `midi`   | `pip install -e ".[midi]"`         | MIDI control (python-rtmidi)              |
-| `syphon` | `pip install -e ".[syphon]"`       | Syphon input on macOS (best in its own venv) |
-| `ndi`    | `pip install -e ".[ndi]"`          | NDI input (also needs the free NDI Runtime) |
 
 ### Materials
 

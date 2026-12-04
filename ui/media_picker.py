@@ -21,10 +21,8 @@ from vmapper.core.media import CameraSource, NDISource, SyphonSource
 LIB_THUMB = QSize(72, 40)
 ROLE = Qt.ItemDataRole.UserRole
 
-SYPHON_SETUP_HINT = ("Not installed. In an isolated venv (its PyObjC pin can conflict with other "
-                     "tools): python3 -m venv .venv && .venv/bin/pip install 'vmapper[syphon]'")
-NDI_SETUP_HINT = ("Not installed. Needs the free NDI Runtime (https://ndi.video) plus: "
-                  "python3 -m venv .venv && .venv/bin/pip install 'vmapper[ndi]'")
+SYPHON_SETUP_HINT = "Syphon is available on macOS only. Install it with: pip install syphon-python"
+NDI_SETUP_HINT = "NDI input is not installed. Install it with: pip install cyndilib"
 
 TYPES = ["Image", "Video", "Camera", "Syphon", "NDI"]
 PREVIEW_SIZE = (160, 90)
@@ -48,6 +46,20 @@ class MediaPicker(QWidget):
         self.preview.setStyleSheet("background: #0e0e0e; border: 1px solid #333; color: #5a5a5a;")
         root.addWidget(self.preview)
 
+        root.addWidget(QLabel("Add a source"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(TYPES)
+        self.type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.type_combo.setMinimumContentsLength(8)
+        self.type_combo.currentTextChanged.connect(self._rebuild_type_controls)
+        root.addWidget(self.type_combo)
+
+        self.type_host = QWidget()
+        self.type_layout = QVBoxLayout(self.type_host)
+        self.type_layout.setContentsMargins(0, 4, 0, 0)
+        root.addWidget(self.type_host)
+
+
         root.addWidget(QLabel("Library \u2014 click to use, right-click to remove"))
         self.library = QListWidget()
         self.library.setViewMode(QListWidget.ViewMode.IconMode)
@@ -56,7 +68,7 @@ class MediaPicker(QWidget):
         self.library.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.library.setMovement(QListWidget.Movement.Static)
         self.library.setWordWrap(True)
-        self.library.setMinimumHeight(LIB_THUMB.height() + 40)
+        self.library.setMinimumHeight(LIB_THUMB.height() + 24)
         self.library.setMaximumHeight(3 * (LIB_THUMB.height() + 30) + 8)
         self.library.itemClicked.connect(lambda it: self.use_item(it.data(ROLE)))
         self.library.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -64,16 +76,6 @@ class MediaPicker(QWidget):
         root.addWidget(self.library)
         self.ctl.mediaLibraryChanged.connect(self.refresh_library)
 
-        root.addWidget(QLabel("Add new"))
-        self.type_combo = QComboBox()
-        self.type_combo.addItems(TYPES)
-        self.type_combo.currentTextChanged.connect(self._rebuild_type_controls)
-        root.addWidget(self.type_combo)
-
-        self.type_host = QWidget()
-        self.type_layout = QVBoxLayout(self.type_host)
-        self.type_layout.setContentsMargins(0, 4, 0, 0)
-        root.addWidget(self.type_host)
 
         self._rebuild_type_controls(self.type_combo.currentText())
         self.refresh_library()
@@ -191,59 +193,67 @@ class MediaPicker(QWidget):
         lay.addWidget(use)
         self.type_layout.addWidget(row)
 
-    def _build_syphon_controls(self) -> None:
-        available = SyphonSource.available()
+    def _live_source_controls(self, kind: str, label: str, available: bool, hint: str, list_fn, empty: str) -> None:
+        """Syphon / NDI: a combo of the senders found right now + Refresh + Use."""
         row = QWidget()
-        lay = QHBoxLayout(row)
+        lay = QVBoxLayout(row)               # the sources panel is narrow: stack, don't squeeze
         lay.setContentsMargins(0, 0, 0, 0)
-        field = QLineEdit()
-        field.setPlaceholderText("Server name (blank = first found)")
-        field.setEnabled(available)
-        lay.addWidget(field, 1)
+        combo = QComboBox()
+        combo.setEditable(False)
+        combo.setMinimumContentsLength(8)
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        refresh = QPushButton("Refresh")
         use = QPushButton("Use")
-        use.setEnabled(available)
-        use.setToolTip("Installed" if available else SYPHON_SETUP_HINT)
-
-        def go() -> None:
-            try:
-                self._adopt("syphon", field.text(), field.text() or "Syphon")
-            except RuntimeError as exc:
-                QMessageBox.warning(self, "Syphon", str(exc))
-        use.clicked.connect(go)
-        lay.addWidget(use)
+        for w in (combo, refresh, use):
+            w.setEnabled(available)
+        use.setToolTip("Show the selected source on this shape" if available else hint)
+        lay.addWidget(combo)
+        buttons = QHBoxLayout()
+        buttons.addWidget(refresh)
+        buttons.addWidget(use)
+        lay.addLayout(buttons)
         self.type_layout.addWidget(row)
-        if not available:
-            hint = QLabel(SYPHON_SETUP_HINT)
-            hint.setWordWrap(True)
-            self.type_layout.addWidget(hint)
+        status = QLabel("")
+        status.setWordWrap(True)
+        self.type_layout.addWidget(status)
 
-    def _build_ndi_controls(self) -> None:
-        available = NDISource.available()
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        field = QLineEdit()
-        field.setPlaceholderText("Source name")
-        field.setEnabled(available)
-        lay.addWidget(field, 1)
-        use = QPushButton("Use")
-        use.setEnabled(available)
-        use.setToolTip("Installed" if available else NDI_SETUP_HINT)
+        def fill() -> None:
+            combo.clear()
+            items = list_fn() if available else []
+            for text, name in items:
+                combo.addItem(text, name)
+            use.setEnabled(available and bool(items))
+            if not available:
+                status.setText(hint)
+            elif items:
+                status.setText(f"{len(items)} {label} source(s) found.")
+            else:
+                combo.addItem(empty)
+                status.setText(empty + " Start the sender, then press Refresh.")
 
         def go() -> None:
-            if not field.text():
+            name = combo.currentData()
+            if name is None:
                 return
             try:
-                self._adopt("ndi", field.text(), field.text())
+                self._adopt(kind, name, f"{label}: {combo.currentText()}")
             except RuntimeError as exc:
-                QMessageBox.warning(self, "NDI", str(exc))
+                QMessageBox.warning(self, label, str(exc))
+        refresh.clicked.connect(fill)
         use.clicked.connect(go)
-        lay.addWidget(use)
-        self.type_layout.addWidget(row)
-        if not available:
-            hint = QLabel(NDI_SETUP_HINT)
-            hint.setWordWrap(True)
-            self.type_layout.addWidget(hint)
+        fill()
+
+    def _build_syphon_controls(self) -> None:
+        self._live_source_controls(
+            "syphon", "Syphon", SyphonSource.available(), SYPHON_SETUP_HINT,
+            lambda: [(f"{n} ({app})" if app else n, n) for n, app in SyphonSource.available_servers()],
+            "No Syphon server running.")
+
+    def _build_ndi_controls(self) -> None:
+        self._live_source_controls(
+            "ndi", "NDI", NDISource.available(), NDI_SETUP_HINT,
+            lambda: [(n, n) for n in NDISource.available_sources()],
+            "No NDI source found on the network.")
 
     # ---- preview -----------------------------------------------------------
     def _refresh_preview(self) -> None:

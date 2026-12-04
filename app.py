@@ -49,9 +49,20 @@ def _set_macos_app_name(name: str) -> None:
         log.debug("could not rename the macOS app: %s", exc)
 
 
+def check_sources() -> int:
+    """`vmapper --check-sources`: print whether NDI / Syphon input work and what they see."""
+    from vmapper.core.media import NDISource, SyphonSource
+    print(f"vmapper {__import__('vmapper').__version__}")
+    print(f"NDI    available={NDISource.available()} sources={NDISource.available_sources()}")
+    print(f"Syphon available={SyphonSource.available()} servers={SyphonSource.available_servers()}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     argv = list(sys.argv if argv is None else argv)
+    if "--check-sources" in argv:
+        return check_sources()
     # Bundled material PNGs carry malformed ICC profiles; libpng warns on every
     # load but the image decodes fine. Silence only the imageio warning category.
     QLoggingCategory.setFilterRules("qt.gui.imageio*=false")

@@ -7,6 +7,7 @@ Sources are referenced by shapes/groups through the project model (media_id).
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -190,74 +191,160 @@ class CameraSource(MediaSource):
 
 
 class SyphonSource(MediaSource):
-    """Receives frames from a Syphon server (open macOS texture-sharing protocol).
+    """Receives frames from a Syphon server (macOS texture sharing: Resolume, OBS with the
+    Syphon plugin, Max, TouchDesigner, ...).
 
-    Requires the optional `syphon-python` dependency (`pip install vmapper[syphon]`),
-    installed in an isolated environment: in this project's conda/venv its pinned
-    PyObjC requirement (~=12.2.2) conflicted with another installed tool (`bleak`,
-    which needs <11.0), so it is not installed by default. Raises RuntimeError with
-    setup instructions if the package isn't importable.
+    Uses `syphon-python`, which ships Syphon.framework. `server_name` / `app_name` pick the
+    server (blank = the first one found). Raises RuntimeError if the package is missing,
+    or if no matching server is running. Syphon is macOS-only.
     """
     kind = "syphon"
+    _directory = None                    # one shared SyphonServerDirectory for the whole app
+    MTL_RGBA8, MTL_BGRA8 = 70, 80        # MTLPixelFormat values Syphon servers publish
 
     def __init__(self, server_name: str = "", app_name: str = "") -> None:
         try:
-            import syphon  # noqa: F401
+            import syphon
         except ImportError as exc:
-            raise RuntimeError(
-                "Syphon support needs the 'syphon-python' package, best installed in its own "
-                "virtual environment (its PyObjC pin can conflict with other tools): "
-                "python3 -m venv .venv && .venv/bin/pip install 'vmapper[syphon]'"
-            ) from exc
-        self._client = syphon.SyphonMetalClient(syphon.SyphonServerDirectory().servers_matching_name(
-            app_name=app_name or None, name=server_name or None)[0])
+            raise RuntimeError("Syphon support needs the 'syphon-python' package (macOS only): "
+                               "pip install syphon-python") from exc
+        desc = None
+        for _ in range(15):              # servers answer the directory's request a moment later
+            found = [d for d in self._servers() if (not server_name or d.name == server_name)
+                     and (not app_name or d.app_name == app_name)]
+            if found:
+                desc = found[0]
+                break
+        if desc is None:
+            what = f"\u201c{server_name}\u201d" if server_name else "any server"
+            raise RuntimeError(f"Syphon server {what} not found. Is the sending app running?")
+        self.server_name, self.app_name = desc.name, desc.app_name
+        self._client = syphon.SyphonMetalClient(desc)
         self._latest: tuple[int, int, bytes] | None = None
+
+    @classmethod
+    def _servers(cls) -> list:
+        import syphon
+        if cls._directory is None:
+            cls._directory = syphon.SyphonServerDirectory()
+            cls._directory.run_loop_interval = 0.2    # `servers` pumps the run loop this long
+        return list(cls._directory.servers)
 
     @staticmethod
     def available() -> bool:
+        import sys
+        if sys.platform != "darwin":
+            return False
         try:
             import syphon  # noqa: F401
             return True
         except ImportError:
             return False
 
+    @classmethod
+    def available_servers(cls) -> list[tuple[str, str]]:
+        """(server name, application name) of every Syphon server running now."""
+        if not cls.available():
+            return []
+        try:
+            return sorted({(d.name, d.app_name) for d in cls._servers()})
+        except Exception:
+            return []
+
+    @classmethod
+    def to_rgba(cls, img, pixel_format: int) -> bytes:
+        """(h, w, 4) texture pixels -> RGBA bytes (Syphon servers usually publish BGRA)."""
+        import numpy as np
+        if pixel_format == cls.MTL_BGRA8:
+            img = img[..., [2, 1, 0, 3]]
+        return np.ascontiguousarray(img).tobytes()
+
     def frame(self):
         if not self._client.has_new_frame:
             return self._latest
-        image = self._client.new_frame_image
-        if image is None:
+        tex = self._client.new_frame_image
+        if tex is None:
             return self._latest
-        w, h = image.texture.width, image.texture.height
-        self._latest = (w, h, bytes(image.to_bytes()))
+        try:
+            from syphon.utils.numpy import copy_mtl_texture_to_image
+            img = copy_mtl_texture_to_image(tex)              # (h, w, 4) uint8
+            self._latest = (int(tex.width()), int(tex.height()), self.to_rgba(img, int(tex.pixelFormat())))
+        except Exception:
+            pass
         return self._latest
+
+    def stop(self) -> None:
+        try:
+            self._client.stop()
+        except Exception:
+            pass
 
 
 class NDISource(MediaSource):
-    """Receives frames from an NDI sender on the local network.
+    """Receives frames from an NDI sender on the local network (OBS, vMix, other apps...).
 
-    Requires the optional `cyndilib` dependency AND the separately-installed,
-    free NDI Runtime (ndi.video) that every NDI application shares on a system.
-    Neither is installed by default: see `pip install vmapper[ndi]`.
+    Uses `cyndilib`, which ships its own NDI library: no separate NDI Runtime install.
+    `source_name` is the sender's full name as listed by `available_sources()`, e.g.
+    "MACBOOKPRO (OBS Preview)". `frame()` never blocks: it returns the newest frame
+    received so far (None until the first one arrives).
     """
     kind = "ndi"
+    _finder = None                       # one shared Finder for the whole app
 
     def __init__(self, source_name: str) -> None:
         try:
             import cyndilib  # noqa: F401
         except ImportError as exc:
-            raise RuntimeError(
-                "NDI support needs the 'cyndilib' package and the free NDI Runtime "
-                "(install from https://ndi.video, shared system-wide by all NDI apps): "
-                "python3 -m venv .venv && .venv/bin/pip install 'vmapper[ndi]'"
-            ) from exc
+            raise RuntimeError("NDI support needs the 'cyndilib' package: pip install cyndilib") from exc
         from cyndilib.receiver import Receiver
-        from cyndilib.finder import Finder
-        finder = Finder()
-        finder.open()
-        source = finder.get_source(source_name)
-        self._receiver = Receiver(color_format="RGBA")
+        from cyndilib.video_frame import VideoRecvFrame
+        from cyndilib.wrapper.ndi_recv import RecvBandwidth, RecvColorFormat
+        finder = self._get_finder()
+        source = None
+        for _ in range(30):              # senders show up a moment after the finder starts
+            source = finder.get_source(source_name)
+            if source is not None:
+                break
+            finder.wait_for_sources(0.2)
+        if source is None:
+            raise RuntimeError(f"NDI source \u201c{source_name}\u201d not found on the network")
+        self.source_name = source_name
+        self._receiver = Receiver(color_format=RecvColorFormat.RGBX_RGBA, bandwidth=RecvBandwidth.highest)
+        self._video = VideoRecvFrame()
+        self._receiver.set_video_frame(self._video)
         self._receiver.set_source(source)
         self._latest: tuple[int, int, bytes] | None = None
+        self._running = True
+        # frames are pulled on their own thread (blocking receive), so the UI thread
+        # only ever swaps in the newest one
+        import threading
+        self._thread = threading.Thread(target=self._pump, name=f"ndi-{source_name}", daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        import numpy as np
+        from cyndilib.receiver import ReceiveFrameType
+        while self._running:
+            try:
+                got = self._receiver.receive(ReceiveFrameType.recv_video, 100)
+            except Exception:
+                time.sleep(0.1)
+                continue
+            if got != ReceiveFrameType.recv_video or not (self._video.xres and self._video.yres):
+                continue
+            arr = np.frombuffer(self._video, np.uint8).copy()
+            arr[3::4] = 255                  # RGBX leaves the alpha byte undefined: force opaque
+            self._latest = (self._video.xres, self._video.yres, arr.tobytes())
+
+    @classmethod
+    def _get_finder(cls):
+        if cls._finder is None:
+            from cyndilib.finder import Finder
+            f = Finder()
+            f.open()
+            f.wait_for_sources(1.0)
+            cls._finder = f
+        return cls._finder
 
     @staticmethod
     def available() -> bool:
@@ -267,12 +354,29 @@ class NDISource(MediaSource):
         except ImportError:
             return False
 
+    @classmethod
+    def available_sources(cls, wait: float = 1.0) -> list[str]:
+        """Names of the NDI senders currently visible on the network."""
+        if not cls.available():
+            return []
+        try:
+            finder = cls._get_finder()
+            finder.wait_for_sources(wait)
+            finder.update_sources()
+            return sorted(finder.get_source_names())
+        except Exception:
+            return []
+
     def frame(self):
-        vf = self._receiver.frame_sync.capture_video()
-        if vf is None:
-            return self._latest
-        self._latest = (vf.xres, vf.yres, bytes(vf.get_buffer()))
         return self._latest
+
+    def stop(self) -> None:
+        self._running = False
+        self._thread.join(timeout=1.0)
+        try:
+            self._receiver.disconnect()
+        except Exception:
+            pass
 
 
 @dataclass
